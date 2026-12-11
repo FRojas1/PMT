@@ -341,11 +341,9 @@ function liveHeaderBlock(d, ctx, matchOver) {
   ];
   // HLTV sometimes includes extra TBA map placeholders alongside the
   // revealed map list. Once any real maps are known, omit those placeholders.
-  var namedMaps = (d.maps || []).filter(function (m) {
-    return m && m.name && !/^(?:tba|tbd)$/i.test(m.name.trim());
-  });
+  var namedMaps = (d.maps || []).filter(namedMap);
   if (!namedMaps.length) {
-    lines.push('**Maps:** TBA  ');
+    lines.push(!matchOver && d.live && d.live.isLive ? '**Map 1:** LIVE  ' : '**Maps:** TBA  ');
   } else {
     namedMaps.forEach(function (m) {
       if (m.status === 'finished') {

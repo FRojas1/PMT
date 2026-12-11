@@ -12,11 +12,10 @@ want, or both, though they inject the same button so run one at a time.
 
 1. `chrome://extensions` → enable **Developer mode**.
 2. **Load unpacked** → pick this `extension/` folder.
-3. Open any HLTV match page. Three buttons sit bottom-right:
-   **Live Match Discussion Thread** for a match that has not finished,
-   **Schedule Post-Match Thread** to have the post-match thread posted by
-   itself once the match ends (see [Scheduled posting](#scheduled-posting)), and
-   **Post-Match Thread** for a match that has already finished.
+3. Open an HLTV match page. Use **Live Match Discussion Thread** or
+   **Post-Match Thread** to generate a thread manually. **Schedule Live Match
+   Discussion** schedules both threads. **Schedule Post-Match Thread** schedules
+   only the PMT. See [Scheduled posting](#scheduled-posting).
 
 ## What it fetches
 
@@ -460,6 +459,22 @@ expires, so this is how a wrong search result gets undone. It only removes the
 `lp:` keys, not your settings.
 
 ## Scheduled posting
+
+### Live discussions (2.7.7)
+
+The shared watcher wakes 30 minutes before the scheduled start to generate
+the LMT. Once posted, its next planned check is five minutes before the match.
+If the watch tab sees an early LIVE signal, it requests a fresh check through
+the same queue. The scheduler confirms the start on HLTV before editing Reddit.
+
+From five minutes before the match, a missing veto keeps the watcher on a
+one-minute interval even if the match is delayed or already live. A single
+check covers veto rows, revealed map names, live status and finished-map
+statistics. The scheduler compares those details with the last confirmed
+post. A veto and a live start seen together produce one edit. If the map
+name is missing at the start, the header shows **Map 1: LIVE**.
+
+### Post-match threads
 
 **Schedule Post-Match Thread** keeps watching a match and posts the thread as
 soon as it is over. Nobody has to be at the keyboard. It can be clicked at any

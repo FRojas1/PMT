@@ -27,7 +27,7 @@
  *                                  exists, completed maps only, no VRS
  *
  * Two schedule buttons use one match workflow in scheduler.js: PMT alone, or
- * an LMT that updates after maps and is followed by a PMT and a closing link.
+ * an LMT that updates at veto, start and map completion, followed by a PMT and a closing link.
  * The same watch tab runs both generation pipelines.
  */
 
@@ -562,7 +562,7 @@ function generate(opts) {
 
   var d;
   try {
-    d = scrapeMatch(document, location.href);
+    d = scrapeMatch(document, location.href, opts.liveInfo);
   } catch (e) {
     PMTLog.error('scrapeMatch threw', e);
     busy = false;
@@ -977,14 +977,15 @@ function paintScheduleButton(kind) {
     ? thread.finalState === 'done' ? 'LMT finalized ✓ - open the thread'
       : thread.finalState === 'stopped' ? 'LMT final edit needs attention'
       : j.liveUpdatesStopped ? 'LMT posted ✓ - updates stopped'
-      : j.overSince ? 'LMT posted ✓ - preparing PMT handoff' : 'LMT posted ✓ - monitoring maps'
+      : j.overSince ? 'LMT posted ✓ - preparing PMT handoff'
+      : thread.waitingForVeto ? 'LMT posted ✓ - waiting for veto' : 'LMT posted ✓ - monitoring maps'
     : 'PMT posted ✓ - open the thread';
   if (state === 'skipped') label = 'LMT skipped - match already over';
   if (state === 'attention') label = 'Scheduled thread needs you';
   if (state === 'failed') label = 'Scheduled thread failed - manage in Options';
   button.textContent = label;
   button.className = 'pmt-launch pmt-launch-schedule' + (state ? ' pmt-sched-' + state : '');
-  var tip = kind === 'live' ? 'Post an LMT five minutes before start, update after maps, then post the PMT and link it from the LMT'
+  var tip = kind === 'live' ? 'Post an LMT 30 minutes before start, check for the veto from 5 minutes before start, update live maps and link the PMT'
     : 'Post when the match ends';
   if (state === 'watching') {
     tip = (j.lastCheckAt ? 'Last checked ' + clockTime(j.lastCheckAt) + '. ' : '') +
@@ -1037,6 +1038,20 @@ function loadScheduledJobs() {
     chrome.storage.local.get([JOBS_KEY], function (v) { updateScheduledJobs(v && v[JOBS_KEY]); });
   });
 }
+// A match can start early while its watch tab is idle. Ask the scheduler
+// for a fresh check when HLTV changes the countdown to LIVE.
+function watchForStart() {
+  var countdown = document.querySelector('.timeAndEvent .countdown');
+  if (!countdown || !new URL(location.href).searchParams.has('pmt-check') || scrapeLive(document).isLive) return;
+  var observer = new MutationObserver(function () {
+    if (!scrapeLive(document).isLive) return;
+    observer.disconnect();
+    chrome.runtime.sendMessage({ type: 'scheduledLiveStart' }, function () { void chrome.runtime.lastError; });
+  });
+  observer.observe(countdown.parentElement, {
+    childList: true, characterData: true, subtree: true, attributeFilter: ['class']
+  });
+}
 chrome.storage.onChanged.addListener(function (changes, area) {
   if (area === 'local' && changes[JOBS_KEY]) updateScheduledJobs(changes[JOBS_KEY].newValue);
   if (area === 'sync' && changes.subreddit) loadScheduledJobs();
@@ -1062,6 +1077,7 @@ if (document.querySelector('.teamsBox') && !document.querySelector('.pmt-launch-
   stack.appendChild(btn);
   document.body.appendChild(stack);
   loadScheduledJobs();
+  watchForStart();
 }
 
 // The watch tab is hidden, and Chrome freezes hidden tabs - it froze one
@@ -1096,6 +1112,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     var isUpdate = msg.type === 'scheduledRegenerate';
     generate({
       kind: msg.kind === 'live' ? 'live' : 'post',
+      liveInfo: msg.liveInfo,
       matchOver: !!msg.matchOver,
       postMatchUrl: msg.postMatchUrl || '',
       noOpen: true,

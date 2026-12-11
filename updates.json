@@ -3,7 +3,7 @@
     "pmt-firefox@addons.local": {
       "updates": [
         {
-          "version": "2.7.6",
+          "version": "2.7.7",
           "update_link": "https://raw.githubusercontent.com/FRojas1/PMT/main/PMT-Firefox.xpi"
         }
       ]

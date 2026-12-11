@@ -74,10 +74,9 @@
 <label for="checkMinutes">Scheduled threads: check the match every (minutes)</label>
 <input type="number" id="checkMinutes" min="0.5" max="30" step="0.5">
 <div class="hint">
-  Each scheduled match shares one background HLTV tab for its LMT and PMT. It is checked
-  this often until HLTV says
-  "Match over" (30 seconds at the least). A match that starts more than 15 minutes from now
-  is only looked at every half hour until shortly before its start time.
+  Each match uses one background HLTV tab. Distant matches are checked every half hour
+  or sooner if a thread is due. A posted LMT checks for a missing veto once a minute
+  starting 5 minutes before the match, regardless of this setting.
 </div>
 
 <label><input type="checkbox" id="autoSubmit"> Submit scheduled threads automatically</label>
@@ -92,8 +91,9 @@
 <h1 style="margin-top:36px">Scheduled threads</h1>
 <p class="hint" style="margin:0 0 8px">
   Schedule a PMT alone, or schedule a live discussion to include both LMT and PMT.
-  The LMT starts five minutes before the match, updates after maps, and links to the PMT
-  when the match ends. Each match has one entry below. Finished entries are kept for a week.
+  The LMT is scheduled for 30 minutes before the match. It adds the veto when available,
+  marks Map 1 LIVE when HLTV reports the start, updates after maps and links to the PMT
+  when the match ends. Finished entries are kept for a week.
 </p>
 <div id="jobs"></div>
 

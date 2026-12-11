@@ -211,12 +211,17 @@ function scrapeFormatBox(doc) {
   };
 }
 
-function scrapeVeto(doc, teams) {
-  var listBox = doc.querySelector('.veto-box.real-veto-only > .padding');
-  if (!listBox || listBox.classList.contains('preformatted-text')) return [];
+function scrapeVeto(doc, teams, knownLines) {
+  var lines = Array.from(doc.querySelectorAll(
+    '.veto-box.real-veto-only > .padding:not(.preformatted-text) div'), txt);
+  var current = parseVetoLines(lines, teams);
+  return current.length || !knownLines ? current : parseVetoLines(knownLines, teams);
+}
+
+function parseVetoLines(lines, teams) {
   var rows = [];
-  Array.prototype.forEach.call(listBox.querySelectorAll('div'), function (div) {
-    var line = txt(div).replace(/^\d+\.\s*/, '');
+  lines.forEach(function (raw) {
+    var line = raw.replace(/^\d+\.\s*/, '');
     var m = line.match(/^(.*?)\s+(removed|picked)\s+(.+)$/i);
     if (m) {
       var side = -1;
@@ -313,20 +318,27 @@ function scrapeMaps(doc) {
 // scheduled start in milliseconds.
 function scrapeLive(doc) {
   var el = doc.querySelector('.timeAndEvent .countdown');
+  var time = doc.querySelector('.timeAndEvent .time[data-unix], .timeAndEvent .date[data-unix]');
   var text = txt(el);
-  var unix = parseInt((el && el.getAttribute('data-unix')) || '0', 10) || 0;
+  var unix = parseInt((el && el.getAttribute('data-unix')) ||
+    (time && time.getAttribute('data-unix')) || '0', 10) || 0;
   var isLive = !!(el && (el.classList.contains('countdown-live') || /^LIVE$/i.test(text)));
   return { isLive: isLive, countdown: text, unix: unix };
 }
 
-// Mark the current map LIVE. HLTV does not label it: the first revealed map
-// that is not finished (and not the optional leftover) is the one being
-// played, but only while the countdown says the match is on.
+function namedMap(m) {
+  return m && m.name && !/^(?:tba|tbd)$/i.test(m.name.trim());
+}
+
+// Map 1 can be named before HLTV creates its results block. Later maps
+// still use the normal upcoming/optional rule.
 function markLiveMap(maps, live) {
   if (!live || !live.isLive) return maps;
-  for (var i = 0; i < maps.length; i++) {
-    if (maps[i].status === 'upcoming' && !maps[i].optional) {
-      maps[i].status = 'live';
+  var named = maps.filter(namedMap);
+  for (var i = 0; i < named.length; i++) {
+    if ((i === 0 && named[i].status !== 'finished') ||
+        (named[i].status === 'upcoming' && !named[i].optional)) {
+      named[i].status = 'live';
       break;
     }
   }
@@ -743,10 +755,14 @@ function scrapeVrs(doc, teams) {
   return rows;
 }
 
-function scrapeMatch(doc, url) {
+function scrapeMatch(doc, url, liveInfo) {
   var teams = scrapeTeams(doc);
   var live = scrapeLive(doc);
-  var maps = markLiveMap(scrapeMaps(doc), live);
+  var maps = scrapeMaps(doc);
+  if (liveInfo && liveInfo.mapNames && liveInfo.mapNames.length && !maps.some(namedMap)) {
+    maps = liveInfo.mapNames.map(function (name) { return { name: name, status: 'upcoming' }; });
+  }
+  markLiveMap(maps, live);
   var eventA = doc.querySelector('.timeAndEvent .event a');
   var matchTimeEl = doc.querySelector('.timeAndEvent .date[data-unix], .timeAndEvent .time[data-unix]');
   var matchUrl = String(url || '').split('#')[0].split('?')[0];
@@ -765,7 +781,7 @@ function scrapeMatch(doc, url) {
     teams: teams,
     live: live,
     format: scrapeFormatBox(doc),
-    veto: scrapeVeto(doc, teams),
+    veto: scrapeVeto(doc, teams, liveInfo && liveInfo.vetoLines),
     maps: maps,
     vods: scrapeVods(doc),
     roles: scrapeRoles(doc),
@@ -781,7 +797,7 @@ function scrapeMatch(doc, url) {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    scrapeMatch: scrapeMatch, scrapeOvertimes: scrapeOvertimes, scrapeRoles: scrapeRoles,
+    scrapeMatch: scrapeMatch, namedMap: namedMap, scrapeOvertimes: scrapeOvertimes, scrapeRoles: scrapeRoles,
     scrapeLineups: scrapeLineups, scrapeLive: scrapeLive, scrapeHltvStreams: scrapeHltvStreams, seriesFromMaps: seriesFromMaps,
     rolesFor: rolesFor, rolesMissing: rolesMissing, mergeRoles: mergeRoles, nickKey: nickKey,
     shortPrize: shortPrize, flagEmoji: flagEmoji, langAnchor: langAnchor,

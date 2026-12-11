@@ -4,7 +4,7 @@ A browser extension for **Google Chrome, Microsoft Edge, and Firefox (desktop)**
 
 The extension collects match information from [HLTV](https://www.hltv.org/) and [Liquipedia](https://liquipedia.net/counterstrike/Main_Page), formats it into a Reddit thread, and lets you review and edit the result before posting. It can also monitor a match and automatically submit its post-match thread when the match ends.
 
-**Update 2.7.5:** every automatically posted PMT gets a final statistics check scheduled for ten minutes after posting, even if HLTV already supplied statistics. The extension regenerates the body, compares it with Reddit's current Markdown, saves only when needed, then closes the workflow's tabs once all work is complete. Scheduled page loads and thread generation continue to share one queue to reduce memory spikes.
+**Version 2.7.7** schedules live discussions 30 minutes before the match. The extension checks for the veto every minute from five minutes before the scheduled start and marks Map 1 **LIVE** when HLTV reports the start. Both updates edit the original thread.
 
 This guide uses the following terms:
 
@@ -28,7 +28,7 @@ The Firefox installer, **[`PMT-Firefox.xpi`](./PMT-Firefox.xpi)**, is located in
 4. Select the downloaded `.xpi` file and confirm installation.
 5. Grant any requested website permissions, then open an [HLTV match page](https://www.hltv.org/matches).
 
-You can also drag the signed `.xpi` into Firefox to start installation. The installed add-on remains available after restarting the browser. **Firefox 142 or newer** is required by the current Firefox manifest.
+You can also drag the signed `.xpi` into Firefox to start installation. The installed add-on remains available after restarting the browser. **Firefox 140 or newer** is required.
 
 To load the Firefox source temporarily for development, use `about:debugging` → **This Firefox** → **Load Temporary Add-on** and choose `new_format/extension/manifest.json`.
 
@@ -42,7 +42,7 @@ The extension is not distributed through the Chrome Web Store. To install it man
 4. Click **Load unpacked**.
 5. Select `new_format/extension/` (the folder containing `manifest.json`).
 
-Keep the folder on your computer while using the extension. The Chromium and Firefox builds have separate source folders.
+Keep the folder on your computer while using the extension. The Chromium and Firefox builds use the same source folder.
 
 ## Creating a Thread
 
@@ -50,7 +50,7 @@ Open a match on [HLTV](https://www.hltv.org/matches). Four buttons appear near t
 
 - **Live Match Discussion Thread** — Generate a discussion thread for an upcoming or ongoing match.
 - **Post-Match Thread** — Generate a post-match thread for a completed match.
-- **Schedule Live Match Discussion** — Schedule both threads: start the LMT five minutes before the match, update it after completed maps, then post the PMT and link to it from the LMT.
+- **Schedule Live Match Discussion** — Schedule the LMT for 30 minutes before the match and the PMT for the end of the series. The LMT updates with the veto, live status, completed maps and a link to the PMT.
 - **Schedule Post-Match Thread** — Monitor a match and prepare or automatically post a thread after it finishes.
 
 For manual thread creation:
@@ -71,11 +71,13 @@ If a Liquipedia page is unavailable, the extension will still attempt to build a
 ## Scheduling Live Match Discussion Threads
 
 1. Open a match on HLTV and click **Schedule Live Match Discussion**. This schedules **both the LMT and PMT**.
-2. The extension starts generating the LMT **five minutes before HLTV's scheduled start**. Actual publication follows generation and Reddit submission. If scheduled during a live match, generation starts on the next check.
-3. After publication, the extension checks approximately every minute and edits that same LMT when a completed map or its delayed statistics become available.
-4. When the series ends, the workflow posts the PMT using the normal statistics readiness rules below. PMT publication proceeds independently of any failed LMT edit.
-5. Once Reddit confirms the PMT URL, the extension makes one final LMT update with the final score, available final-map information, and a notice linking to the **post-match discussion**. The rest of the LMT stays in place.
-6. LMT editing then stops. The shared HLTV watcher remains available for missing PMT statistics and its final statistics check ten minutes after publication.
+2. The extension starts generating the LMT **30 minutes before HLTV's scheduled start**. If you schedule it later, including during play, it starts on the next check. Publication follows generation and Reddit submission.
+3. If the initial post has no veto, the watcher checks **every minute starting five minutes before the match**. It ignores simulated vetoes and adds the actual picks and bans to the same thread as soon as they appear. Checks continue through a delay or a live start while the veto is missing.
+4. When HLTV shows **LIVE**, the LMT marks the first map live. If the map name is still unknown, the header shows **Map 1: LIVE** until HLTV reveals it. An early veto or a scheduled time passing on its own does not mark the match live.
+5. The watcher continues to update the same LMT for completed maps and delayed statistics. Unchanged checks do not trigger Reddit edits.
+6. When the series ends, the workflow posts the PMT using the normal statistics readiness rules below. PMT publication proceeds independently of any failed LMT edit.
+7. Once Reddit confirms the PMT URL, the extension makes one final LMT update with the final score, available final-map information, and a notice linking to the **post-match discussion**. The rest of the LMT stays in place.
+8. LMT editing then stops. The shared HLTV watcher remains available for missing PMT statistics and its final statistics check ten minutes after publication.
 
 Each match and destination subreddit has **one scheduled entry and one shared HLTV watch tab**, with separate submission and editing records for each Reddit post. Scheduling a PMT first and then an LMT upgrades the existing workflow; scheduling both never creates a second PMT. If the match has already ended before an LMT was posted, the workflow skips the LMT and proceeds to the PMT.
 
@@ -190,11 +192,14 @@ Include the relevant logs and a brief description when reporting an issue. Remov
 
 ### Firefox
 
+Since 2.7.6 firefox will automatically check for and install an updated version from this repository.
+
+To manually update:
 1. Download the latest **Mozilla-signed** `PMT-Firefox.xpi`.
 2. Open `about:addons` → gear icon → **Install Add-on From File…** and select it.
 3. Confirm the update if prompted.
 
-To replace the currently installed add-on, the new `.xpi` must use the same Firefox add-on ID and a newer version number in its manifest. Manually distributed unlisted add-ons do not automatically update unless a separate update mechanism has been configured.
+You can check the current extension version from `about:addons` and clicking on HLTV Post-Match Thread Tool
 
 ## Repository Layout
 
@@ -209,7 +214,7 @@ PMT/
 
 ## Development checks
 
-Run `node --test tests/*.test.js` from the repository root (Node.js 18 or newer). The tests simulate browser storage, tabs, time and Reddit acknowledgements without making network requests or posting real threads. They cover the final-check delay, queue availability and overlapping checks, asynchronous generation and Reddit completion, the LMT handoff, delayed statistics, cancellation, retries, monitoring expiry, restart recovery, duplicate-submit protection and tab ownership. The Reddit content-script tests exercise matching bodies without Save, changed bodies with verified Save, manual-edit protection and author checks. These are behavior checks, not a live Firefox memory benchmark.
+Run `node --test tests/*.test.js` from the repository root with Node.js 18 or newer. The live scheduling tests simulate browser storage, tabs, time and Reddit acknowledgements without making network requests or posting real threads. They cover posting time, early and delayed starts, veto timing, Map 1 display, worker restarts, duplicate prevention, completed maps and the transition to the PMT.
 
 ## Notes
 

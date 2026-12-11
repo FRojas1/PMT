@@ -220,7 +220,7 @@ function renderThread(job, thread, box) {
   var summary = name + ': ' + (thread.state === 'watching' ? 'pending' : thread.state);
   if (thread.kind === 'live' && thread.state === 'posted') {
     summary += thread.finalState === 'done' ? ' · finalized' : job.liveUpdatesStopped ? ' · updates stopped'
-      : job.overSince ? ' · PMT handoff pending' : ' · monitoring maps';
+      : job.overSince ? ' · PMT handoff pending' : thread.waitingForVeto ? ' · waiting for veto' : ' · monitoring maps';
   }
   if (thread.update) {
     summary += thread.update.purpose === 'verify' ? ' · final stats check: ' + thread.update.status :

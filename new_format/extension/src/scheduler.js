@@ -15,12 +15,14 @@ var UPDATE_CHECK_MS = 60000;
 var EDIT_TIMEOUT_MS = 3 * 60000;
 var MAX_EDIT_ATTEMPTS = 3;
 var LIVE_MAX_MONITOR_MS = 18 * 3600000;
-var LIVE_POST_LEAD_MS = 5 * 60000;
+var LIVE_POST_LEAD_MS = 30 * 60000;
+var PRE_START_CHECK_MS = 5 * 60000;
 var BUILD_TIMEOUT_MS = 5 * 60000;
 var SUBMIT_TIMEOUT_MS = 10 * 60000;
 var UNSEEN_SUBMIT_MS = 2 * 60000;
 var GIVE_UP_MS = 12 * 3600000;
 var FAR_OFF_MS = 15 * 60000;
+var FAR_CHECK_MS = 30 * 60000;
 var MAX_BUILD_ATTEMPTS = 3;
 var MAX_SUBMIT_OPENS = 3;
 var KEEP_FINISHED_MS = 7 * 24 * 3600000;
@@ -313,6 +315,13 @@ function migrateJobs(jobs, settings) {
     refreshJobState(job);
     jobs[id] = job;
   });
+  // A schedule saved by an earlier release may still be asleep until T-5.
+  jobList(jobs).forEach(function (job) {
+    var live = job.threads.live, start = job.lastSeen && job.lastSeen.unix;
+    if (!job.cancelled && live && live.state === 'watching' && start && !live.nextAttemptAt && !job.errors) {
+      job.nextCheckAt = Math.min(job.nextCheckAt || 0, Math.max(Date.now(), start - LIVE_POST_LEAD_MS));
+    }
+  });
   return redundant.filter(function (entry) {
     return !jobList(jobs).some(function (job) { return job.watchTabId === entry.tabId; });
   });
@@ -563,7 +572,7 @@ function readMatchState() {
   function txt(el) { return el ? el.textContent.replace(/\s+/g, ' ').trim() : ''; }
   var box = document.querySelector('.teamsBox');
   var cd = document.querySelector('.timeAndEvent .countdown');
-  var time = document.querySelector('.timeAndEvent .time[data-unix]');
+  var time = document.querySelector('.timeAndEvent .time[data-unix], .timeAndEvent .date[data-unix]');
   var countdown = txt(cd);
   var matchOver = /match over/i.test(countdown);
   var scoreOf = function (n) {
@@ -577,6 +586,7 @@ function readMatchState() {
   var finished = [];
   
 Array.prototype.forEach.call(document.querySelectorAll('.mapholder'), function (h) {
+  if (h.closest('.simulated-map, .simulated-veto-only')) return;
   var over = h.querySelector('.results-left.won, .results-left.lost, .results-right.won, .results-right.lost');
   var a = h.querySelector('.results-center-stats a');
   var id = ((a && a.getAttribute('href')) || '').match(/\/mapstatsid\/(\d+)\//);
@@ -612,6 +622,16 @@ Array.prototype.forEach.call(document.querySelectorAll('.mapholder'), function (
   }
 });
 
+  // This function runs in the tab without access to the scheduler's helpers.
+  // Ignore simulated vetoes, the format box, and unrevealed map placeholders.
+  var vetoLines = Array.from(document.querySelectorAll(
+    '.veto-box.real-veto-only > .padding:not(.preformatted-text) div'), txt).filter(function (line) {
+    return /\s(?:picked|removed)\s.+|\swas left over$/i.test(line);
+  });
+  var mapNames = Array.from(document.querySelectorAll(
+    '.maps .real-veto-only .mapholder .mapname'), txt).filter(function (name) {
+    return name && !/^(?:tba|tbd)$/i.test(name);
+  });
   var allTables = document.querySelectorAll('#all-content table.totalstats').length;
 
   var head = (document.title || '') + ' ' + (document.body ? document.body.textContent.slice(0, 2000) : '');
@@ -634,6 +654,8 @@ Array.prototype.forEach.call(document.querySelectorAll('.mapholder'), function (
     statsReady: allTables >= 2 && !missing.length,
     statsTables: allTables,
     mapsMissingStats: missing,
+    vetoLines: vetoLines,
+    mapNames: mapNames,
     finishedMaps: finished.length,
     finishedMapSignature: finished.join('|')
   };
@@ -687,6 +709,25 @@ function phaseOf(s) {
   return s.live ? 'live' : 'not started';
 }
 
+// A veto, the map names and the LIVE flag can arrive in any order. Ignore
+// countdown ticks and in-progress round scores, which need no Reddit edit.
+function liveSignature(s) {
+  return JSON.stringify([s.live ? 'live' : s.unix || 0,
+    s.vetoLines || [], s.mapNames || [], s.finishedMapSignature || '']);
+}
+
+function nextLiveCheckAt(s, live, startedAt, now, interval) {
+  // The initial post can already include a veto. Use the same HLTV visit for
+  // the start, veto and map checks, even when the veto arrives after LIVE.
+  if (!s.live && !live.waitingForVeto && s.unix - now > PRE_START_CHECK_MS) {
+    return Math.min(now + FAR_CHECK_MS, s.unix - PRE_START_CHECK_MS);
+  }
+  live.waitingForVeto = !s.vetoLines.length;
+  var delay = live.waitingForVeto ? UPDATE_CHECK_MS : Math.min(interval, UPDATE_CHECK_MS);
+  var next = Math.max(now, startedAt + delay);
+  return !s.live && s.unix > now ? Math.min(next, s.unix) : next;
+}
+
 
 /* -------------------------------------------------------- shared watcher */
 
@@ -728,7 +769,8 @@ function closeFinishedRedditTabs(job) {
 function completeUpdate(job, t) {
   var u = t.update, now = Date.now();
   u.status = u.purpose === 'maps' && !job.overSince ? 'waiting' : 'done';
-  u.nextAt = u.status === 'waiting' ? now + UPDATE_CHECK_MS : null;
+  // Time spent generating and saving an edit counts toward the next minute.
+  u.nextAt = u.status === 'waiting' ? job.nextCheckAt : null;
   u.attempts = 0; u.buildErrors = 0; u.error = null;
   if (u.purpose === 'final') t.finalState = 'done';
   if (t.kind !== 'post') return;
@@ -798,18 +840,18 @@ function checkMatch(job, settings) {
         if (threads(j).some(function (t) { return t.state === 'posted' && t.update; })) {
           interval = Math.min(interval, UPDATE_CHECK_MS);
         }
-        var before = j.lastSeen && j.lastSeen.phase;
+        var previous = j.lastSeen || {};
         j.watchTabId = w.tabId; j.lastCheckAt = now;
         j.checks = (j.checks || 0) + 1; j.errors = 0;
         j.lastSeen = Object.assign({}, s, { phase: phaseOf(s),
-          unix: s.unix || (j.lastSeen && j.lastSeen.unix) || 0 });
+          unix: s.unix || previous.unix || 0 });
         var currentUrl = String(s.url || '').split(/[?#]/)[0];
         if (matchIdOf(currentUrl) === j.matchId) j.matchUrl = currentUrl;
         if (s.teams.length === 2 && s.teams[0] && s.teams[1]) {
           j.label = s.teams.join(' vs ') + (s.event ? ' / ' + s.event : '');
         }
         var lastNote = j.log.length ? j.log[j.log.length - 1].at : 0;
-        if (before !== j.lastSeen.phase || now - lastNote >= HEARTBEAT_MS) {
+        if (previous.phase !== j.lastSeen.phase || now - lastNote >= HEARTBEAT_MS) {
           jobNote(j, j.lastSeen.phase, { countdown: s.countdown, score: s.score.join(':') });
         }
         j.nextCheckAt = now + interval;
@@ -820,6 +862,15 @@ function checkMatch(job, settings) {
             if (t.update && t.update.status === 'waiting') stopUpdate(j, t, 'match was deleted or cancelled', true);
           });
           return;
+        }
+        if (live) {
+          // Keep the last real veto and map names across an incomplete page,
+          // including a reload just as Map 1 starts or the series ends.
+          if (!s.vetoLines || !s.vetoLines.length) j.lastSeen.vetoLines = previous.vetoLines || [];
+          if (!s.mapNames || !s.mapNames.length) j.lastSeen.mapNames = previous.mapNames || [];
+          if (j.lastSeen.vetoLines.length && !(previous.vetoLines || []).length) {
+            threadNote(j, live, 'veto available', { rows: j.lastSeen.vetoLines.length });
+          }
         }
         if (s.over) {
           if (!j.overSince) { j.overSince = now; jobNote(j, 'match finished; preparing the post-match thread'); }
@@ -848,19 +899,25 @@ function checkMatch(job, settings) {
           }
           return;
         }
-        if (live && live.state === 'watching' && now >= (live.nextAttemptAt || 0) &&
-            (s.live || (j.lastSeen.unix > 0 && now >= j.lastSeen.unix - LIVE_POST_LEAD_MS))) {
-          intent = { kind: 'live', purpose: 'initial' };
-        } else if (live && live.state === 'posted' && !j.liveUpdatesStopped && live.update &&
-            live.update.status === 'waiting' && now >= (live.update.nextAt || 0) &&
-            (s.finishedMapSignature || '') !== (live.publishedSignature || '')) {
-          intent = { kind: 'live', purpose: 'maps' };
-        }
         var start = j.lastSeen.unix;
-        if (!s.live && start - now > FAR_OFF_MS) {
-          j.nextCheckAt = now + Math.min(30 * 60000, start - now - LIVE_POST_LEAD_MS);
-        } else if (live && live.state === 'watching' && start - LIVE_POST_LEAD_MS > now) {
-          j.nextCheckAt = Math.min(j.nextCheckAt, start - LIVE_POST_LEAD_MS);
+        var postAt = start - LIVE_POST_LEAD_MS;
+        var posting = live && live.state === 'watching' && now >= (live.nextAttemptAt || 0) &&
+          (s.live || (start > 0 && now >= postAt));
+        var monitoring = live && live.state === 'posted' && !j.liveUpdatesStopped && live.update &&
+          live.update.status === 'waiting';
+        if (posting || monitoring) {
+          j.nextCheckAt = nextLiveCheckAt(j.lastSeen, live, startedAt, now, interval);
+        } else if (!s.live && live && live.state === 'watching' && postAt > now) {
+          j.nextCheckAt = Math.min(now + FAR_CHECK_MS, postAt);
+        } else if (!s.live && start - now > FAR_OFF_MS) {
+          // PMT-only schedules keep their original wake-up, including T-30 to T-15.
+          j.nextCheckAt = Math.min(now + FAR_CHECK_MS, start - PRE_START_CHECK_MS);
+        }
+        if (posting) {
+          intent = { kind: 'live', purpose: 'initial' };
+        } else if (monitoring && (!live.update.buildErrors || now >= (live.update.nextAt || 0)) &&
+            liveSignature(j.lastSeen) !== live.publishedSignature) {
+          intent = { kind: 'live', purpose: 'maps' };
         }
       }).then(function (j) {
         var close = abandonSubmit == null ? Promise.resolve() : getTab(abandonSubmit).then(function (t) {
@@ -888,7 +945,8 @@ function startBuild(id, kind, purpose, pageReady) {
     if (kind === 'live' && purpose !== 'initial' && job.liveUpdatesStopped) return;
     if (purpose === 'final' && !finalNeeded(job)) return;
     build = { kind: kind, purpose: purpose, threadId: t.id, requestId: requestId(),
-      startedAt: Date.now(), signature: job.lastSeen && job.lastSeen.finishedMapSignature || '' };
+      startedAt: Date.now(), signature: kind === 'live' ? liveSignature(job.lastSeen || {}) :
+        job.lastSeen && job.lastSeen.finishedMapSignature || '' };
     job.build = build;
     if (purpose === 'initial') {
       t.state = 'generating'; t.buildAttempts = (t.buildAttempts || 0) + 1;
@@ -913,6 +971,8 @@ function startBuild(id, kind, purpose, pageReady) {
         return ungroupTab(w.tabId).then(function () {
           return sendToTab(w.tabId, { type: purpose === 'initial' ? 'scheduledGenerate' : 'scheduledRegenerate',
             jobId: build.threadId, requestId: build.requestId, kind: kind,
+            liveInfo: kind === 'live' && current.lastSeen ?
+              { vetoLines: current.lastSeen.vetoLines, mapNames: current.lastSeen.mapNames } : null,
             matchOver: purpose === 'final', postMatchUrl: purpose === 'final' ? current.threads.post.threadUrl : '' }, 15);
         }).then(function (r) {
           if (!r || !r.accepted) throw new Error((r && r.error) || 'the match tab did not accept the build');
@@ -1078,8 +1138,7 @@ function submitLanded(msg, sender) {
       t.publishedSignature = t.initialSignature || '';
       job.monitorDeadline = Date.now() + LIVE_MAX_MONITOR_MS;
       t.update = { purpose: 'maps', status: job.overSince ? 'done' : 'waiting',
-        nextAt: Date.now() + UPDATE_CHECK_MS, deadline: job.monitorDeadline };
-      job.nextCheckAt = Math.min(job.nextCheckAt || Infinity, Date.now() + UPDATE_CHECK_MS);
+        nextAt: job.nextCheckAt, deadline: job.monitorDeadline };
     } else if (!job.cancelled && t.kind === 'post' && t.submitClickedAt) {
       t.verifyAt = t.postedAt + FINAL_STATS_DELAY_MS;
       t.update = { purpose: t.needsStats ? 'stats' : 'verify', status: 'waiting',
@@ -1516,7 +1575,29 @@ function focusJob(id, kind) {
 
 /* ------------------------------------------------------------ messaging */
 
+// A countdown change only wakes the shared queue. The refreshed HLTV page
+// must confirm LIVE before we generate anything, and retries keep their delay.
+function scheduledLiveStart(msg, sender) {
+  if (!sender.tab) return;
+  return withJobs(function (jobs) {
+    var job = jobList(jobs).find(function (j) {
+      return j.watchTabId === sender.tab.id && j.matchId === matchIdOf(sender.tab.url);
+    });
+    if (!job || job.cancelled || job.liveUpdatesStopped || job.overSince || job.build ||
+        job.errors || !job.lastSeen || job.lastSeen.live || job.nextCheckAt <= Date.now()) return;
+    var live = job.threads.live;
+    if (!live || live.state !== 'posted' || !live.update ||
+        live.update.status !== 'waiting' || live.update.buildErrors) return;
+    var now = Date.now();
+    if (now - (live.lastStartSignal || 0) < UPDATE_CHECK_MS) return;
+    live.lastStartSignal = now;
+    job.nextCheckAt = live.update.nextAt = now;
+    return true;
+  }).then(function (due) { if (due) return tick(); });
+}
+
 var SCHEDULE_HANDLERS = {
+  scheduledLiveStart: scheduledLiveStart,
   scheduleAdd: function (msg) { return addJob(msg.url, msg.label, msg.kind); },
   scheduleStopUpdates: function (msg) { return stopLiveUpdates(msg.jobId); },
   scheduleCancel: function (msg) { return cancelJob(msg.jobId); },
