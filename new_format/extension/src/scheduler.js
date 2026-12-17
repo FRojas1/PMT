@@ -18,6 +18,7 @@ var LIVE_MAX_MONITOR_MS = 18 * 3600000;
 var LIVE_POST_LEAD_MS = 30 * 60000;
 var PRE_START_CHECK_MS = 5 * 60000;
 var BUILD_TIMEOUT_MS = 5 * 60000;
+var WATCH_REQUEST_TIMEOUT_MS = 25000;
 var SUBMIT_TIMEOUT_MS = 10 * 60000;
 var UNSEEN_SUBMIT_MS = 2 * 60000;
 var GIVE_UP_MS = 12 * 3600000;
@@ -126,7 +127,13 @@ function withJobs(change, readOnly) {
           else resolve();
         });
       });
-      return saved.then(function () { syncAlarmAndBadge(jobs); return copy(out); });
+      return saved.then(function () {
+        // Every exit path (timeout, cancel, expiry, tab loss or success) drops
+        // that build's shared lookups as soon as its state change commits.
+        syncLookupOwners(jobs);
+        syncAlarmAndBadge(jobs);
+        return copy(out);
+      });
     });
   });
   jobsLock = run.catch(function () {});
@@ -550,23 +557,38 @@ function watchTab(job) {
   });
 }
 
-// A content script is only listening once the page has run it, which can be a
-// beat after the load reports complete.
-function sendToTab(tabId, msg, tries) {
-  return new Promise(function (resolve, reject) {
-    chrome.tabs.sendMessage(tabId, msg, function (res) {
-      var err = chrome.runtime.lastError;
-      if (!err) return resolve(res);
-      if (tries > 1 && /receiving end does not exist|could not establish connection/i.test(err.message)) {
-        return wait(1000)
-          .then(function () { return sendToTab(tabId, msg, tries - 1); })
-          .then(resolve, reject);
-      }
-      reject(new Error(err.message));
-    });
+// A stalled watch-tab API call would hold the scheduler tick itself and
+// prevent the five-minute build watchdog from ever running.
+function watchRequest(request, operation) {
+  var timer;
+  var timeout = new Promise(function (_, reject) {
+    timer = setTimeout(function () {
+      var err = new Error('watch tab timed out during ' + operation);
+      err.watchTimeout = true;
+      reject(err);
+    }, WATCH_REQUEST_TIMEOUT_MS);
   });
+  return Promise.race([request, timeout]).finally(function () { clearTimeout(timer); });
 }
 
+// A content script is only listening once the page has run it, which can be a
+// beat after the load reports complete.
+async function sendToTab(tabId, msg, tries) {
+  for (var attempt = 1; attempt <= tries; attempt++) {
+    try {
+      return await watchRequest(new Promise(function (resolve, reject) {
+        chrome.tabs.sendMessage(tabId, msg, function (res) {
+          var err = chrome.runtime.lastError;
+          if (err) reject(new Error(err.message));
+          else resolve(res);
+        });
+      }), 'generation acknowledgement');
+    } catch (e) {
+      if (attempt === tries || !/receiving end does not exist|could not establish connection/i.test(e.message)) throw e;
+      await wait(1000);
+    }
+  }
+}
 
 function readMatchState() {
   function txt(el) { return el ? el.textContent.replace(/\s+/g, ' ').trim() : ''; }
@@ -670,7 +692,7 @@ Array.prototype.forEach.call(document.querySelectorAll('.mapholder'), function (
 function readMatchStateSettled(tabId, token, matchId, startedAt, left) {
   if (left == null) left = 10;
 
-  return runInTab(tabId, readMatchState).then(function (s) {
+  return watchRequest(runInTab(tabId, readMatchState), 'match state read').then(function (s) {
     var hasToken =
       String(s.url || '').indexOf('pmt-check=' + token) >= 0;
 
@@ -691,7 +713,7 @@ function readMatchStateSettled(tabId, token, matchId, startedAt, left) {
 
     return s;
   }, function (e) {
-    if (isMissingTabError(e) || left <= 1) throw e;
+    if (e.watchTimeout || isMissingTabError(e) || left <= 1) throw e;
 
     return wait(1500).then(function () {
       return readMatchStateSettled(
@@ -981,12 +1003,27 @@ function startBuild(id, kind, purpose, pageReady) {
     }).catch(function (e) { return buildFailed(id, build.requestId, errorText(e)); });
   });
 }
+// Store only the latest snapshot. If the watch tab stops responding, the
+// scheduler can still report which optional reads were outstanding.
+function buildProgress(msg, sender) {
+  return withJobs(function (jobs) {
+    var found = findThread(jobs, msg.jobId);
+    if (!found || !sender.tab || sender.tab.id !== found.job.watchTabId) return;
+    var build = found.job.build;
+    if (!build || build.threadId !== msg.jobId || build.requestId !== msg.requestId) return;
+    build.pending = msg.pending;
+    build.timedOut = msg.timedOut;
+  });
+}
 function buildFailed(id, token, error) {
   var abandoned = null;
   return updateJob(id, function (job) {
     var build = job.build;
     if (!build || build.requestId !== token) return;
     var t = job.threads[build.kind];
+    if (build.pending || build.timedOut) {
+      threadNote(job, t, 'last generation progress', { pending: build.pending, timedOut: build.timedOut });
+    }
     abandoned = { watchTabId: job.watchTabId, matchId: job.matchId };
     job.watchTabId = null;
     job.build = null; job.replaceWatchTab = true; job.nextCheckAt = Date.now() + UPDATE_CHECK_MS;
@@ -1013,6 +1050,9 @@ function threadBuilt(msg, sender) {
         (build.legacy ? !!msg.requestId : build.requestId !== msg.requestId) ||
         !sender.tab || sender.tab.id !== job.watchTabId) return;
     result = { jobId: job.id, token: build.requestId, purpose: build.purpose, threadId: t.id };
+    if (msg.timedOut && msg.timedOut.length) {
+      threadNote(job, t, 'optional reads timed out', { operations: msg.timedOut });
+    }
     if (!msg.ok || !msg.body || (build.purpose === 'initial' && !msg.title)) {
       result.error = msg.error || 'the build produced no thread'; return;
     }
@@ -1606,6 +1646,7 @@ var SCHEDULE_HANDLERS = {
   scheduleRemove: function (msg) { return removeJob(msg.jobId); },
   scheduleFocus: function (msg) { return focusJob(msg.jobId, msg.kind); },
   scheduledThread: threadBuilt,
+  scheduledBuildProgress: buildProgress,
   scheduledRegenerated: threadBuilt,
   scheduledJobForSubmit: jobForSubmit,
   scheduledSubmitClicking: submitGoAhead,

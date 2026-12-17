@@ -30,10 +30,15 @@ Everything comes off the match page unless listed here.
 | Liquipedia event page | stream links, and the bracket for "advances to … and will face …" |
 | Liquipedia team pages ×2 | full team name, social links, roster, coach, benched players |
 
-**Only the search lookups are cached.** The HLTV↔Liquipedia mapping is stored in
-`chrome.storage.local` keyed by the HLTV URL and kept indefinitely, so a team is
-searched for once and never again. Page *contents* are always re-read, so a
-thread can never be built from a stale roster, prize pool or ranking.
+The extension stores successful Liquipedia page addresses under the HLTV URL in
+`chrome.storage.local`. When the HLTV URL is missing it uses the entity type
+and name. The extension fetches the page contents again for every build.
+
+Empty or timed-out searches, wrong page types and mismatched team names trigger
+a 15-minute cooldown. A cooldown entry contains the search name, reason and
+retry time. A different name, an explicit panel override or a cleared field on
+manual regeneration bypasses the cooldown. An article fetch timeout leaves a
+previously saved URL intact.
 
 The three resolved Liquipedia URLs appear in the panel. Editing one and hitting
 **Regenerate** uses it and writes it to the cache — which is also the fallback if
@@ -89,9 +94,6 @@ idle. If a Liquipedia tab is already open it is borrowed and left alone.
   fire on an article that happens to quote one. An intercepted response is
   logged with `"intercepted": true` and an excerpt of whatever answered instead,
   rather than being parsed into a thread with an empty roster in it.
-
-Search results are cached forever, so a repeat run performs **zero** searches —
-which is the main defence against being rate-limited in the first place.
 
 The run log records the route every request took (`"via"`: `worker`, `tab-fetch`,
 `tab-navigate`, `google-tab`, `brave-tab`) and, on a fallback, what triggered it —
@@ -454,11 +456,38 @@ messages. Page contents are never logged beyond sizes and that failure excerpt.
 The panel's status line already names what is missing in plain words, e.g.
 `Body copied. Missing: Liquipedia event (HTTP 403); Liquipedia Spirit (HTTP 403).`
 
-**Options page also has "Forget Liquipedia links"** — the link cache never
-expires, so this is how a wrong search result gets undone. It only removes the
-`lp:` keys, not your settings.
+**Forget Liquipedia links** in Options clears both saved URLs and failed
+lookup cooldowns. Settings and scheduled jobs are preserved.
 
 ## Scheduled posting
+
+### Recovering stalled lookups (2.7.8)
+
+A stalled read in the shared background tab could outlive all three attempts
+to generate a thread. Once the read returned, the tab could still perform
+searches from those failed attempts. The Brazil fe vs Portugal fe regression
+test covers the separate case where a search returns the wrong national team.
+
+- Each optional search or page read gets 25 seconds, including queue time,
+  retries, redirects and response body reads. The match page allows an extra
+  half second for the background script to report which step timed out.
+  A search and the article it finds have separate deadlines. PMT checks the
+  results document's origin, path and query before using its links. If a
+  previous search is still visible, it skips those results.
+- The worker associates lookups with the sender tab and scheduled build ID.
+  It restores that association from saved jobs after a restart. Cancelling,
+  replacing or completing a build invalidates its outstanding lookups.
+- The queue skips cancelled requests and stops waiting on an unresponsive
+  browser API. Only the active request can retire its helper tab. PMT leaves
+  borrowed tabs open. Late callbacks cannot start a second navigation.
+- A timed-out optional operation appears in the job and generation logs.
+  The renderer can still use the original match page and successful reads.
+  PMT also saves the latest pending operations for the build watchdog.
+- Reading match state and acknowledging generation have separate 25-second
+  limits. Failure of either step uses the existing scheduler recovery path.
+  A missing match page cannot produce a thread.
+- The sequential scheduler, three-second spacing, five-minute build watchdog,
+  three attempts, Reddit submission authorization and final stats checks remain.
 
 ### Live discussions (2.7.7)
 
@@ -600,10 +629,9 @@ takes no lock.
 
 The worker also watches Chrome's `frozen` flag on its working tabs. A tab frozen
 mid-build is logged (`Chrome froze the watch tab`) and taken out of the group.
-A build that times out says whether Chrome had frozen the tab, and the retry's
-reload wakes it. A build that reports in after its timeout but before the retry
-is used. One that reports in after the job gave up is kept, not posted, so
-**Copy body** has it.
+A build that times out records the last available progress snapshot. The
+scheduler closes its watch tab, ignores late results and starts the next
+attempt in a fresh tab.
 
 **A busy tab strip is waited out.** Chrome refuses every tab edit (open, reload,
 close, group) while it considers the tab strip busy, with *"Tabs cannot be
@@ -650,10 +678,8 @@ submit had already been clicked.
 | **Submit scheduled threads automatically** is off | review the page and press submit |
 
 A thread you finish by hand from that tab still counts as posted. A job gives up
-(`failed`) if HLTV deletes the match, if the page will not load three times
-running, if the build fails three times, or if the match is still not over 12
-hours after its start time. If HLTV shows a challenge three checks running, a
-notification asks you to pass it in the watch tab.
+if HLTV deletes the match, ten consecutive match checks fail, three builds
+fail or the monitoring time limit expires.
 
 **Options → Scheduled threads** lists every job, newest first, with its state,
 last check, the thread link once posted, anything the thread was missing, and a
@@ -684,5 +710,5 @@ one before it goes up.
 Same as the old-format build: title, highlights and body are all editable,
 **Regenerate** re-renders without re-opening reddit, and the submit page opens as
 a text post with the title filled in and the `Discussion | Esports` flair applied.
-See `../../old_format/extension/README.md` for the flair selectors and the
+See `../old_format/extension/README.md` for the flair selectors and the
 generated `src/teams.js` flair table.

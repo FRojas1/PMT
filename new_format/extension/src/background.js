@@ -16,10 +16,8 @@
  * looks like the user because it is the user. So searches are performed by
  * navigating a background tab, and page contents are read from inside it. One
  * tab is opened lazily, shared across a run, and closed once the run has been
- * idle for a few seconds; if the user already has a Liquipedia tab open, that
- * one is borrowed and left alone. The idle delay is load-bearing: tab work is
- * serialised, so the outstanding-operation count hits zero between every fetch,
- * and closing at that instant races the next acquire against tabs.remove. The
+ * idle for a few seconds. A borrowed Liquipedia tab is never closed. The
+ * delay prevents the next read from racing tabs.remove between operations. The
  * dying tab still matches `liquipedia.net/*`, the next read inherits its id,
  * and twenty seconds later extractHtml dies with "No tab with id".
  *
@@ -103,29 +101,65 @@ function excerptOf(text) {
 /* ------------------------------------------------------------- the tab */
 
 var tab = null;          // { id, ours }
-var tabUsers = 0;        // outstanding operations
 var closeTimer = null;
-var TAB_IDLE_MS = 10000; // close our tab once the run has gone quiet
+var TAB_IDLE_MS = 10000;
 var queue = Promise.resolve();
 var lastSearchAt = 0;
+var LOOKUP_TIMEOUT_MS = 25000;
+var lookups = new Set();
+var scheduledOwners = new Map();
 
 function isMissingTabError(e) {
-  return /No tab with id/i.test(String((e && e.message) || e || ''));
+  return /No tab with id|Invalid tab ID/i.test(String((e && e.message) || e || ''));
 }
 
-// Everything that touches the tab is serialised: one navigation at a time, and
-// searches spaced out so they look like a person typing rather than a script.
-function enqueue(fn) {
-  var run = queue.then(fn, fn);
-  queue = run.catch(function () {});
-  return run;
+// The scheduler publishes committed build ownership, including after a worker
+// restart. A tab ID alone is insufficient because retries can reuse a tab.
+function syncLookupOwners(jobs) {
+  scheduledOwners.clear();
+  Object.keys(jobs).forEach(function (id) {
+    var j = jobs[id];
+    if (!j.cancelled && j.build && j.watchTabId != null) {
+      scheduledOwners.set(j.watchTabId, j.build.requestId);
+    }
+  });
+  lookups.forEach(function (op) {
+    if (op.buildId && scheduledOwners.get(op.senderId) !== op.buildId) {
+      op.controller.abort(new Error('scheduled build ended'));
+    }
+  });
+}
+
+function cancelLookups(senderId, lookupId) {
+  lookups.forEach(function (op) {
+    if (op.senderId === senderId && (!lookupId || lookupId === op.id)) {
+      op.controller.abort(new Error('lookup cancelled'));
+    }
+  });
+}
+
+// Browser operations such as executeScript cannot be cancelled by the caller.
+// Stop waiting immediately and guard every subsequent tab action with the signal.
+function untilAborted(signal, work) {
+  return new Promise(function (resolve, reject) {
+    signal.throwIfAborted();
+    function stop() { reject(signal.reason); }
+    signal.addEventListener('abort', stop, { once: true });
+    Promise.resolve().then(function () {
+      signal.throwIfAborted();
+      return work();
+    }).then(resolve, reject).finally(function () { signal.removeEventListener('abort', stop); });
+  });
 }
 
 function forgetTab(id) {
   if (tab && (id == null || tab.id === id)) tab = null;
 }
 
-chrome.tabs.onRemoved.addListener(function (id) { forgetTab(id); });
+chrome.tabs.onRemoved.addListener(function (id) {
+  forgetTab(id);
+  cancelLookups(id);
+});
 
 function tabStillOpen(tabId) {
   return new Promise(function (resolve) {
@@ -151,12 +185,13 @@ function tabStillOpen(tabId) {
 var TAB_STRIP_BUSY = /cannot be edited right now|dragging a tab/i;
 var TAB_EDIT_PATIENCE_MS = 30000;
 
-function tabEdit(call, done, waited) {
+function tabEdit(call, done, waited, signal) {
+  if (signal && signal.aborted) return done(signal.reason);
   waited = waited || 0;
   call(function (result) {
     var err = chrome.runtime.lastError;
     if (err && TAB_STRIP_BUSY.test(err.message) && waited < TAB_EDIT_PATIENCE_MS) {
-      return setTimeout(function () { tabEdit(call, done, waited + 250); }, 250);
+      return setTimeout(function () { tabEdit(call, done, waited + 250, signal); }, 250);
     }
     done(err ? new Error(err.message) : null, result);
   });
@@ -171,82 +206,89 @@ function tabEditP(call) {
   });
 }
 
-function createOurTab(resolve, reject) {
-  tabEdit(function (cb) {
-    chrome.tabs.create({ url: 'about:blank', active: false }, cb);
-  }, function (err, created) {
-    if (err || !created) return reject(err || new Error('could not open a background tab'));
-    tab = { id: created.id, ours: true };
-    resolve(tab);
-  });
+function removeHelper(id) {
+  tabEdit(function (cb) { chrome.tabs.remove(id, cb); }, function () {});
 }
 
-function openOrBorrowTab() {
-  return new Promise(function (resolve, reject) {
-    chrome.tabs.query({ url: 'https://liquipedia.net/*' }, function (tabs) {
-      if (tabs && tabs.length) {
-        // a just-closed tab still matches this query for a moment; using that
-        // id is how a team read died with "No tab with id" after the event
-        // page had already been read and the shared tab torn down
-        return tabStillOpen(tabs[0].id).then(function (open) {
-          if (open) {
-            tab = { id: tabs[0].id, ours: false };
-            return resolve(tab);
-          }
-          createOurTab(resolve, reject);
-        });
-      }
-      createOurTab(resolve, reject);
-    });
-  });
-}
-
-function acquireTab() {
-  tabUsers++;
-  if (closeTimer) {
-    clearTimeout(closeTimer);
-    closeTimer = null;
-  }
+async function acquireTab(signal) {
   if (tab) {
-    return tabStillOpen(tab.id).then(function (open) {
-      if (open) return tab;
-      tab = null;
-      return openOrBorrowTab();
-    });
+    var previous = tab;
+    var open = await tabStillOpen(previous.id);
+    signal.throwIfAborted();
+    if (open && tab === previous) return previous;
+    forgetTab(previous.id);
   }
-  return openOrBorrowTab();
+  var tabs = await new Promise(function (resolve) {
+    chrome.tabs.query({ url: 'https://liquipedia.net/*' }, function (results) {
+      resolve(chrome.runtime.lastError ? [] : results || []);
+    });
+  });
+  signal.throwIfAborted();
+  if (tabs.length && await tabStillOpen(tabs[0].id)) {
+    signal.throwIfAborted();
+    tab = { id: tabs[0].id, ours: false };
+    return tab;
+  }
+  return new Promise(function (resolve, reject) {
+    tabEdit(function (cb) {
+      chrome.tabs.create({ url: 'about:blank', active: false }, cb);
+    }, function (err, created) {
+      if (err || !created) return reject(err || new Error('could not open a background tab'));
+      if (signal.aborted) {
+        removeHelper(created.id);
+        return reject(signal.reason);
+      }
+      tab = { id: created.id, ours: true };
+      resolve(tab);
+    }, 0, signal);
+  });
 }
 
-function releaseTab() {
-  tabUsers--;
-  if (tabUsers > 0 || !tab) return;
-  // Do not close here. The queue runs one fetch at a time, so this count is
-  // zero between the event page and each team page; closing then hands the
-  // next read a dying id. Keep the handle (and the clearance cookie the tab
-  // just earned) and only tear our tab down once the run has gone idle.
-  if (!tab.ours) return;
-  closeTimer = setTimeout(function () {
-    closeTimer = null;
-    if (tabUsers > 0 || !tab || !tab.ours) return;
-    var id = tab.id;
-    tabEdit(function (cb) { chrome.tabs.remove(id, cb); }, function () { forgetTab(id); });
-  }, TAB_IDLE_MS);
+function retireHelper() {
+  var old = tab;
+  tab = null;
+  if (old && old.ours) removeHelper(old.id);
 }
 
-function runWithTab(work) {
-  return acquireTab()
-    .then(work)
-    .then(function (res) { releaseTab(); return res; },
-          function (e) { releaseTab(); throw e; });
+// Keep the real queue tail until the *preceding* item finishes, even when a
+// waiting item is cancelled. Only the active item may retire the shared tab.
+function withLookupTab(op, work) {
+  op.stage = 'waiting for shared tab';
+  var signal = op.controller.signal;
+  var run = queue.then(async function () {
+    checkLookup(op);
+    clearTimeout(closeTimer);
+    try {
+      return await untilAborted(signal, async function () {
+        for (var attempt = 0; attempt < 2; attempt++) {
+          try {
+            op.stage = 'opening shared tab';
+            var t = await acquireTab(signal);
+            checkLookup(op);
+            return await work(t);
+          } catch (e) {
+            signal.throwIfAborted();
+            if (attempt || !isMissingTabError(e)) throw e;
+            forgetTab();
+          }
+        }
+      });
+    } finally {
+      if (signal.aborted) retireHelper();
+      else if (tab && tab.ours) closeTimer = setTimeout(retireHelper, TAB_IDLE_MS);
+    }
+  });
+  queue = run.catch(function () {});
+  return run;
 }
 
 // Navigate and wait for the *new* load to finish. The previous helper treated
 // the tab's current "complete" as success, which is the page we are leaving
 // whenever the shared tab is reused.
-function navigate(tabId, url) {
+function navigate(tabId, url, signal) {
   return loadTab(tabId, function (done) {
-    tabEdit(function (cb) { chrome.tabs.update(tabId, { url: url }, cb); }, done);
-  }, url);
+    tabEdit(function (cb) { chrome.tabs.update(tabId, { url: url }, cb); }, done, 0, signal);
+  }, url, signal);
 }
 
 // A load that never reports complete is given up on after this long and the
@@ -261,13 +303,19 @@ var LOAD_TIMEOUT_MS = 20000;
 // given, is what lets a no-op navigation to the current page finish. The load
 // timeout only starts once Chrome has accepted the edit - a busy tab strip can
 // hold that up for a while, and the page then still has its whole load ahead.
-function loadTab(tabId, start, url) {
+function loadTab(tabId, start, url, signal) {
   return new Promise(function (resolve, reject) {
+    function onAbort() { finish(signal.reason); }
+    if (signal) {
+      signal.throwIfAborted();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     var settled = false;
     var seenLoading = false;
     function finish(err) {
       if (settled) return;
       settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
       clearTimeout(timer);
@@ -304,7 +352,8 @@ function samePage(actual, wanted) {
   }
 }
 
-function runInTab(tabId, func, args) {
+function runInTab(tabId, func, args, signal) {
+  if (signal) signal.throwIfAborted();
   return chrome.scripting.executeScript({ target: { tabId: tabId }, func: func, args: args || [] })
     .then(function (frames) {
       if (!frames || !frames[0]) throw new Error('no result from tab');
@@ -312,8 +361,8 @@ function runInTab(tabId, func, args) {
     });
 }
 
-function tabOrigin(tabId) {
-  return runInTab(tabId, function () { return location.origin; }).catch(function (e) {
+function tabOrigin(tabId, signal) {
+  return runInTab(tabId, function () { return location.origin; }, [], signal).catch(function (e) {
     if (isMissingTabError(e)) throw e;
     return '';
   });
@@ -360,14 +409,19 @@ function extractHtml() {
   return { url: location.href, html: '<!doctype html>' + document.documentElement.outerHTML };
 }
 
-function sameOriginFetch(u) {
-  return fetch(u, { credentials: 'include' })
-    .then(function (r) {
-      return r.text().then(function (t) {
-        return { ok: r.ok, status: r.status, url: r.url, text: t };
-      });
-    })
-    .catch(function (e) { return { ok: false, status: 0, url: u, error: String((e && e.message) || e) }; });
+// Injected functions have no access to the worker's AbortSignal. Also bound
+// the response body read inside the page, including in a borrowed tab.
+async function sameOriginFetch(u, deadline) {
+  var controller = new AbortController();
+  var timer = setTimeout(function () { controller.abort(); }, Math.max(0, deadline - Date.now()));
+  try {
+    var r = await fetch(u, { credentials: 'include', signal: controller.signal });
+    return { ok: r.ok, status: r.status, url: r.url, text: await r.text() };
+  } catch (e) {
+    return { ok: false, status: 0, url: u, error: String(e.message || e) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /* ----------------------------------------------------------------- actions */
@@ -497,71 +551,60 @@ function spaceOutSearches() {
   return new Promise(function (r) { setTimeout(r, wait); });
 }
 
-// One engine: navigate, read the links, keep the first article. Never rejects -
-// a failed engine is a step in the trace, and the next one still gets its turn.
-function askEngine(tabId, engine, query, kind, trace) {
-  return spaceOutSearches()
-    .then(function () { return navigate(tabId, engine.url(query)); })
-    .then(function () { return tabUrl(tabId); })
-    .then(function (landed) {
-      // a challenge page is a different origin, and injection there is refused
-      return runInTab(tabId, extractResultLinks).then(
-        function (page) { return { landed: landed, page: page }; },
-        function (e) {
-          if (isMissingTabError(e)) throw e;
-          return { landed: landed, page: null, error: String(e.message || e) };
-        }
-      );
-    })
-    .then(function (got) {
-      var page = got.page;
-      var url = page ? pickResult(page.hrefs, kind) : '';
-      var blocked = looksBlocked(got.landed || (page && page.url), page);
-      trace.push({
-        step: engine.name,
-        title: page ? page.title : undefined,
-        links: page ? page.hrefs.length : 0,
-        blocked: blocked || undefined,
-        error: got.error,
-        // when nothing came back, the page itself usually says why
-        excerpt: url ? undefined : (page ? page.bodyExcerpt : undefined)
-      });
-      return url;
-    }, function (e) {
-      if (isMissingTabError(e)) throw e;
-      trace.push({ step: engine.name, error: String(e.message || e) });
-      return '';
-    });
+// A slow navigation can leave the previous results document visible. Check
+// the URL read inside that document, even if tabs.get reports the new URL.
+function matchesSearch(actual, wanted) {
+  try {
+    var page = new URL(actual);
+    var target = new URL(wanted);
+    return page.origin === target.origin && page.pathname === target.pathname &&
+      page.searchParams.get('q') === target.searchParams.get('q');
+  } catch (e) {
+    return false;
+  }
 }
 
-function searchEngines(tabId, query, kind, trace) {
-  // each engine in turn, stopping at the first that answers - a second
-  // engine is only ever asked when the first came back empty or blocked
-  return SEARCH_ENGINES.reduce(function (chain, engine) {
-    return chain.then(function (found) {
-      if (found && found.url) return found;
-      return askEngine(tabId, engine, query, kind, trace).then(function (url) {
-        return { url: url, via: engine.name + '-tab' };
-      });
-    });
-  }, Promise.resolve(null));
-}
-
-function searchInTab(kind, name) {
+async function searchInTab(kind, name, op) {
   var query = searchQueryFor(name);
   var trace = [];
-  return enqueue(function () {
-    return runWithTab(function (t) { return searchEngines(t.id, query, kind, trace); })
-      .catch(function (e) {
-        if (!isMissingTabError(e)) throw e;
-        forgetTab();
-        return runWithTab(function (t) { return searchEngines(t.id, query, kind, trace); });
-      })
-      .then(function (res) {
-        return { url: res.url, via: res.url ? res.via : 'none', trace: trace };
-      }, function (e) {
-        return { url: '', via: 'error', error: String(e.message || e), trace: trace };
-      });
+  var signal = op.controller.signal;
+  return withLookupTab(op, async function (t) {
+    for (var engine of SEARCH_ENGINES) {
+      signal.throwIfAborted();
+      op.stage = engine.name + ' search';
+      try {
+        await spaceOutSearches();
+        checkLookup(op);
+        var target = engine.url(query);
+        await navigate(t.id, target, signal);
+        checkLookup(op);
+        var landed = await tabUrl(t.id);
+        checkLookup(op);
+        var page = null, error = null;
+        op.stage = engine.name + ' result extraction';
+        try {
+          page = await runInTab(t.id, extractResultLinks, [], signal);
+        } catch (e) {
+          if (isMissingTabError(e)) throw e;
+          error = String(e.message || e);
+        }
+        var blocked = looksBlocked(landed || (page && page.url), page);
+        if (page && !matchesSearch(page.url || landed, target)) {
+          error = 'search tab did not load the requested query';
+          page = null;
+        }
+        var url = page ? pickResult(page.hrefs, kind) : '';
+        trace.push({ step: engine.name, title: page && page.title,
+          links: page ? page.hrefs.length : 0, blocked: blocked || undefined,
+          error: error || undefined, excerpt: !url && page ? page.bodyExcerpt : undefined });
+        if (url) return { url: url, via: engine.name + '-tab', trace: trace };
+      } catch (e) {
+        signal.throwIfAborted();
+        if (isMissingTabError(e)) throw e;
+        trace.push({ step: engine.name, error: String(e.message || e) });
+      }
+    }
+    return { url: '', via: 'none', trace: trace };
   });
 }
 
@@ -569,9 +612,10 @@ function searchInTab(kind, name) {
 // because it is far quicker, and drops to the tab whenever that does not come
 // back with the article - a challenge, a filter's block page, or no response
 // at all.
-function fetchPage(url) {
+function fetchPage(url, op) {
   var t0 = Date.now();
-  return fetch(url, { credentials: 'include' })
+  op.stage = 'worker fetch';
+  return fetch(url, { credentials: 'include', signal: op.controller.signal })
     .then(function (r) {
       return r.text().then(function (text) { return { response: r, text: text }; });
     })
@@ -587,7 +631,7 @@ function fetchPage(url) {
         var v = r.headers.get(h);
         if (v) headers[h] = v;
       });
-      return retryInTab(url, {
+      return retryInTab(url, op, {
         ok: false, status: r.status, statusText: r.statusText || '', url: r.url,
         bytes: text.length, ms: Date.now() - t0, via: 'worker', headers: headers,
         excerpt: excerptOf(text), challenge: isChallenge(r.status, text),
@@ -598,16 +642,17 @@ function fetchPage(url) {
       // No response at all - blocked at the network layer, offline, or DNS
       // sinkholed. The tab still gets its own try: whatever refused the worker
       // may well let a normal navigation through.
-      return retryInTab(url, {
+      return retryInTab(url, op, {
         ok: false, status: 0, url: url, via: 'worker', ms: Date.now() - t0,
         error: String((e && e.message) || e), networkError: true
       });
     });
 }
 
-function retryInTab(url, failed) {
+function retryInTab(url, op, failed) {
+  checkLookup(op);
   if (!isLiquipediaUrl(url) && !isHltvUrl(url)) return Promise.resolve(failed);
-  return fetchPageInTab(url).then(function (viaTab) {
+  return fetchPageInTab(url, op).then(function (viaTab) {
     viaTab.retriedAfter = {
       status: failed.status, bytes: failed.bytes, challenge: failed.challenge,
       intercepted: failed.intercepted, networkError: failed.networkError,
@@ -620,8 +665,9 @@ function retryInTab(url, failed) {
 // A fetch from inside the tab. Quicker than a navigation and the cookie is sent
 // without question, but it is still a fetch, and a filter that blocks those on
 // sight blocks this one too - so its answer is checked like any other.
-function fetchInTab(tabId, url, t0) {
-  return runInTab(tabId, sameOriginFetch, [url]).then(function (r) {
+function fetchInTab(tabId, url, t0, op) {
+  op.stage = 'tab fetch';
+  return runInTab(tabId, sameOriginFetch, [url, op.deadline], op.controller.signal).then(function (r) {
     var ok = r.ok && isRealPage(url, r.text);
     return { ok: ok, status: r.status, url: r.url, text: r.text,
              bytes: (r.text || '').length, ms: Date.now() - t0, via: 'tab-fetch',
@@ -630,20 +676,22 @@ function fetchInTab(tabId, url, t0) {
   });
 }
 
-function readViaTab(t, url, t0) {
-  return tabOrigin(t.id).then(function (origin) {
+function readViaTab(t, url, t0, op) {
+  op.stage = 'reading tab origin';
+  return tabOrigin(t.id, op.controller.signal).then(function (origin) {
+    checkLookup(op);
     // already on this origin: try the cheap same-origin fetch first, and
     // navigate only if it comes back with something else
     var want = pageOrigin(url);
     var quick = origin && origin === want
-      ? fetchInTab(t.id, url, t0).catch(function (e) {
+      ? fetchInTab(t.id, url, t0, op).catch(function (e) {
           if (isMissingTabError(e)) throw e;
           return null;
         })
       : Promise.resolve(null);
     return quick.then(function (r) {
       if (r && r.ok) return r;
-      return navigateInTab(t.id, url, t0).then(function (viaNav) {
+      return navigateInTab(t.id, url, t0, op).then(function (viaNav) {
         // `retriedAfter` belongs to the worker fetch that got us here, so
         // the rung skipped inside the tab is reported under its own name
         if (r) {
@@ -654,11 +702,6 @@ function readViaTab(t, url, t0) {
       });
     });
   });
-}
-
-function tabFetchFailed(url, t0, e) {
-  return { ok: false, status: 0, url: url, via: 'tab', ms: Date.now() - t0,
-           error: String((e && e.message) || e) };
 }
 
 function wait(ms) {
@@ -682,41 +725,77 @@ function navigatedResult(r, url, t0, ok) {
 // into the real page. The first `complete` is that interstitial, so if the
 // body still looks like a challenge we wait and read again rather than
 // handing the interstitial back as the article.
-function navigateInTab(tabId, url, t0) {
-  return navigate(tabId, url)
-    .then(function () { return readNavigatedPage(tabId, url, t0, 15); });
+function navigateInTab(tabId, url, t0, op) {
+  checkLookup(op);
+  op.stage = 'tab navigation';
+  return navigate(tabId, url, op.controller.signal)
+    .then(function () { return readNavigatedPage(tabId, url, t0, 15, op); });
 }
 
-function readNavigatedPage(tabId, url, t0, left) {
-  return runInTab(tabId, extractHtml).then(function (r) {
+function readNavigatedPage(tabId, url, t0, left, op) {
+  checkLookup(op);
+  op.stage = 'tab page extraction';
+  return runInTab(tabId, extractHtml, [], op.controller.signal).then(function (r) {
     var ok = isRealPage(url, r.html);
     if (ok) return navigatedResult(r, url, t0, true);
     if (left > 1 && looksLikeChallenge(r.html)) {
-      return wait(1000).then(function () { return readNavigatedPage(tabId, url, t0, left - 1); });
+      return wait(1000).then(function () { return readNavigatedPage(tabId, url, t0, left - 1, op); });
     }
     return navigatedResult(r, url, t0, false);
   }, function (e) {
     if (isMissingTabError(e)) throw e;
+    op.controller.signal.throwIfAborted();
     if (left > 1) {
-      return wait(1000).then(function () { return readNavigatedPage(tabId, url, t0, left - 1); });
+      return wait(1000).then(function () { return readNavigatedPage(tabId, url, t0, left - 1, op); });
     }
     throw e;
   });
 }
 
-function fetchPageInTab(url) {
+function fetchPageInTab(url, op) {
   var t0 = Date.now();
-  return enqueue(function () {
-    return runWithTab(function (t) { return readViaTab(t, url, t0); })
-      .catch(function (e) {
-        if (!isMissingTabError(e)) return tabFetchFailed(url, t0, e);
-        // the tab we were using vanished (closed mid-flight, or we inherited
-        // an id that was already gone). try once more with a fresh tab.
-        forgetTab();
-        return runWithTab(function (t) { return readViaTab(t, url, t0); })
-          .catch(function (e2) { return tabFetchFailed(url, t0, e2); });
-      });
-  });
+  return withLookupTab(op, function (t) { return readViaTab(t, url, t0, op); });
+}
+
+// A suspended worker can resume promise continuations before its timer fires.
+function expireLookup(op) {
+  op.timedOut = true;
+  op.controller.abort(new Error('lookup timed out during ' + op.stage));
+}
+
+function checkLookup(op) {
+  if (Date.now() >= op.deadline && !op.controller.signal.aborted) expireLookup(op);
+  op.controller.signal.throwIfAborted();
+}
+
+// This clock includes queue time. Releasing a build must also release any
+// blocked operation, including an API callback that never returns.
+async function handleLookup(msg, sender) {
+  var start = Date.now();
+  var op = { id: msg.lookupId, buildId: msg.buildId, senderId: sender.tab && sender.tab.id,
+    stage: 'checking build', controller: new AbortController(),
+    deadline: Math.min(msg.deadline || Infinity, start + LOOKUP_TIMEOUT_MS) };
+  lookups.add(op);
+  var timer = setTimeout(function () { expireLookup(op); }, Math.max(0, op.deadline - start));
+  try {
+    return await untilAborted(op.controller.signal, async function () {
+      if (op.buildId) {
+        await schedulerReady;
+        if (scheduledOwners.get(op.senderId) !== op.buildId) op.controller.abort(new Error('scheduled build ended'));
+      }
+      checkLookup(op);
+      if (msg.type === 'search') return searchInTab(msg.kind, msg.name, op);
+      return msg.viaTab ? fetchPageInTab(msg.url, op) : fetchPage(msg.url, op);
+    });
+  } catch (e) {
+    var timedOut = !!op.timedOut;
+    return { ok: false, url: msg.type === 'search' ? '' : msg.url, via: 'error',
+      status: 0, ms: Date.now() - start, stage: op.stage, timedOut: timedOut,
+      cancelled: op.controller.signal.aborted && !timedOut, error: String(e.message || e) };
+  } finally {
+    clearTimeout(timer);
+    lookups.delete(op);
+  }
 }
 
 /* ---------------------------------------------------------------- messaging */
@@ -729,15 +808,13 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     sendResponse({ ok: true });
     return false;
   }
-  if (msg && msg.type === 'fetchText') {
-    // viaTab: the caller already tried a fetch (the match page, for HLTV)
-    // and it came back challenged. Skip the worker rung - it cannot do
-    // better than a same-origin fetch from hltv.org itself.
-    (msg.viaTab ? fetchPageInTab(msg.url) : fetchPage(msg.url)).then(sendResponse);
-    return true;
+  if (msg && msg.type === 'cancelLookup' && msg.lookupId && sender.tab) {
+    cancelLookups(sender.tab.id, msg.lookupId);
+    sendResponse({ ok: true });
+    return false;
   }
-  if (msg && msg.type === 'search') {
-    searchInTab(msg.kind, msg.name).then(sendResponse);
+  if (msg && (msg.type === 'fetchText' || msg.type === 'search')) {
+    handleLookup(msg, sender).then(sendResponse);
     return true;
   }
   return false;

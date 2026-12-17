@@ -122,7 +122,7 @@ document.getElementById('clearLogs').addEventListener('click', function () {
   chrome.storage.local.remove('pmt:logs', renderRuns);
 });
 
-// The Liquipedia link cache never expires, so this is how a wrong match gets undone.
+// Clear both saved URLs and temporary failed-lookup entries.
 document.getElementById('clearCache').addEventListener('click', function () {
   chrome.storage.local.get(null, function (all) {
     var keys = Object.keys(all).filter(function (k) { return k.indexOf('lp:') === 0; });
@@ -170,6 +170,8 @@ function jobReport(job) {
       (job.staleChecks ? ', stale pages in a row ' + job.staleChecks : '') +
       (job.errors ? ', errors in a row ' + job.errors : ''),
     '# copied ' + when(Date.now()),
+    job.build ? '# building ' + JSON.stringify({ purpose: job.build.purpose, since: when(job.build.startedAt),
+      pending: job.build.pending, timedOut: job.build.timedOut }) : '',
     '# threads ' + JSON.stringify(job.threads && Object.keys(job.threads).map(function (kind) {
       var t = job.threads[kind];
       return { kind: kind, id: t.id, state: t.state, url: t.threadUrl,

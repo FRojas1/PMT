@@ -4,7 +4,7 @@ A browser extension for **Google Chrome, Microsoft Edge, and Firefox (desktop)**
 
 The extension collects match information from [HLTV](https://www.hltv.org/) and [Liquipedia](https://liquipedia.net/counterstrike/Main_Page), formats it into a Reddit thread, and lets you review and edit the result before posting. It can also monitor a match and automatically submit its post-match thread when the match ends.
 
-**Version 2.7.7** schedules live discussions 30 minutes before the match. The extension checks for the veto every minute from five minutes before the scheduled start and marks Map 1 **LIVE** when HLTV reports the start. Both updates edit the original thread.
+**Version 2.7.8** keeps the posting queue moving when a search or an extra page stalls. PMT builds the thread with the available HLTV data, records which requests timed out and discards queued lookups from abandoned builds.
 
 This guide uses the following terms:
 
@@ -66,7 +66,7 @@ Depending on what's available, threads can include scores and map statistics, pl
 
 The extension searches for the relevant Liquipedia event and team pages. If a link is wrong or missing, change its URL in the thread panel and click **Regenerate**. Corrected links are remembered for future use. Clear a URL field and regenerate to search again.
 
-If a Liquipedia page is unavailable, the extension will still attempt to build a thread using available HLTV data.
+When a search times out, returns nothing or leads to a mismatched team or page type, PMT uses the available HLTV data. It waits **15 minutes** before searching for that entry again. To retry immediately, leave its URL field blank and click **Regenerate**, or paste a corrected URL and regenerate. A slow article request keeps its previously saved link.
 
 ## Scheduling Live Match Discussion Threads
 
@@ -153,6 +153,8 @@ Scheduled checks, generation, Reddit submissions and Reddit edits share one queu
 
 The check interval is a target. With many matches, a slow generation or Reddit confirmation can delay other checks and posting. Existing timeouts and retries let the queue continue; a timed-out generation tab is closed before another match starts. After a background-worker restart, saved build/submission/edit states prevent a second match from starting while earlier work is still active.
 
+Each optional search or page read has a **25-second budget** including time spent waiting for the shared tab. A search and the resulting article are separate requests. Slow lookups can leave out roster, bracket or overtime details. The match page remains required. If a build ends, PMT cancels its pending background work and ignores late replies.
+
 This limits scheduled loading spikes. It does not unload existing idle tabs or limit manual generation started with the thread buttons.
 
 ## Settings and Troubleshooting
@@ -171,6 +173,8 @@ Use **Forget Liquipedia links** in Options to clear previously remembered links.
 ### Scheduled thread not posting or updating
 
 Check **Options → Scheduled threads** and inspect the job log. Common causes include an unfinished match, delayed HLTV statistics, an unavailable source page, an interrupted browser tab, Reddit authentication problems, CAPTCHA, or flair errors.
+
+The scheduled job log lists timed-out operations. While a build is running, **Copy log** includes its latest pending requests. If a thread already failed before updating, check the destination subreddit and use **Retry PMT** on that job if it is still missing. Installing an update keeps failed jobs in their existing state.
 
 An automatically submitted PMT should show a pending **final stats check** in Options even when its initial body included every map. If some statistics were missing, recovery continues first. Check the per-thread status and job log if an update stops. A manually edited Reddit post will not be overwritten.
 
@@ -192,14 +196,14 @@ Include the relevant logs and a brief description when reporting an issue. Remov
 
 ### Firefox
 
-Since 2.7.6 firefox will automatically check for and install an updated version from this repository.
+Starting with 2.7.6, Firefox checks this repository for signed updates. The bundled signed installer is **2.7.7**. Version **2.7.8** is available as source pending Mozilla signing.
 
 To manually update:
 1. Download the latest **Mozilla-signed** `PMT-Firefox.xpi`.
 2. Open `about:addons` → gear icon → **Install Add-on From File…** and select it.
 3. Confirm the update if prompted.
 
-You can check the current extension version from `about:addons` and clicking on HLTV Post-Match Thread Tool
+To check the installed version, open `about:addons` and select **HLTV Post-Match Thread Tool**.
 
 ## Repository Layout
 
@@ -207,14 +211,18 @@ You can check the current extension version from `about:addons` and clicking on 
 PMT/
 ├── README.md
 ├── PMT-Firefox.xpi           # Mozilla-signed Firefox installer
+├── updates.json              # Firefox update feed for the signed installer
 ├── new_format/
+│   ├── DevLog.md             # Implementation and release notes
 │   └── extension/            # Extension source code
 └── old_format/               # Legacy format
 ```
 
-## Development checks
+## Preparing a Firefox release
 
-Run `node --test tests/*.test.js` from the repository root with Node.js 18 or newer. The live scheduling tests simulate browser storage, tabs, time and Reddit acknowledgements without making network requests or posting real threads. They cover posting time, early and delayed starts, veto timing, Map 1 display, worker restarts, duplicate prevention, completed maps and the transition to the PMT.
+1. Package the contents of `new_format/extension/` with `manifest.json` at the archive root and submit the ZIP to Mozilla for signing.
+2. Save the signed add-on as `PMT-Firefox.xpi` in the repository root.
+3. Check that the signed manifest and `updates.json` use the same add-on ID and version. Publish both files together so Firefox always downloads the advertised version.
 
 ## Notes
 

@@ -16,10 +16,9 @@
  *
  * Liquipedia has no lookup by HLTV name, so those three pages are located by
  * search (Google, then Brave). Those lookups are the one thing that IS cached -
- * keyed by the HLTV URL, kept indefinitely, and editable in the panel - so a
- * team is only ever searched for once. Clearing a box in the panel forgets the
- * saved page and searches again. Page contents are always re-read, so a thread
- * can never be built from a stale roster or ranking.
+ * keyed by HLTV URL. Failed lookups have a short cooldown. Clearing a box in
+ * the panel and regenerating starts a fresh search. Page contents are always
+ * re-read for current rosters and rankings.
  *
  * Two threads from the same page:
  *   Post-Match Thread              finished match, VRS, highlights, "advances to"
@@ -46,76 +45,115 @@ function getSettings() {
   });
 }
 
-/* ------------------------------------------------------------------ fetch */
+/* ---------------------------------------------------------- optional reads */
 
-// HLTV is same-origin from here, so it is fetched directly. Anything else
-// has to go via the service worker. A challenged HLTV response (Cloudflare's
-// "Just a moment..." on /stats/ is the usual one) drops to the same tab
-// Liquipedia already uses - a fetch cannot run that interstitial.
-function fetchDoc(url, label) {
-  var t0 = Date.now();
-  var tag = label ? label + ' <- ' + url : url;
+var OPTIONAL_READ_MS = 25000;
+var MISS_TTL_MS = 15 * 60000;
+var lookupSequence = 0;
 
-  if (url.indexOf('https://www.hltv.org') === 0) {
-    return fetch(url, { credentials: 'include' }).then(function (r) {
-      return r.text().then(function (t) {
-        var info = { via: 'page', status: r.status, bytes: t.length, ms: Date.now() - t0 };
-        if (r.ok && !hltvLooksChallenged(t)) {
-          PMTLog.info('fetch ' + tag, info);
-          return { doc: parseHtml(t), url: r.url };
-        }
-        info.excerpt = t.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400);
-        info.challenge = hltvLooksChallenged(t) || undefined;
-        info.intercepted = r.ok || undefined;
-        return fetchViaWorker(url, tag, true, info);
-      });
-    }, function (e) {
-      return fetchViaWorker(url, tag, true, {
-        via: 'page', status: 0, ms: Date.now() - t0,
-        networkError: true, error: String((e && e.message) || e)
-      });
-    });
+// One request covers every fallback for that resource, including response
+// body reads. A search and the resulting article have separate budgets.
+// Keep a local timer even for messages in case the worker never replies.
+function optionalReads(opts) {
+  var pending = new Map(), timedOut = [], progressTimer;
+  function progress() {
+    if (!opts.requestId || progressTimer) return;
+    progressTimer = setTimeout(function () {
+      progressTimer = null;
+      chrome.runtime.sendMessage({ type: 'scheduledBuildProgress', jobId: opts.scheduled,
+        requestId: opts.requestId, pending: Array.from(pending.values()), timedOut: timedOut.slice() },
+      function () { void chrome.runtime.lastError; });
+    }, 500);
   }
-
-  return fetchViaWorker(url, tag, false, null);
-}
-
-function hltvLooksChallenged(text) {
-  return /just a moment|verify you are human|checking your browser/i.test(text || '');
-}
-
-function fetchViaWorker(url, tag, viaTab, pageFailed) {
-  return new Promise(function (resolve, reject) {
-    chrome.runtime.sendMessage({ type: 'fetchText', url: url, viaTab: viaTab }, function (res) {
-      if (chrome.runtime.lastError) {
-        PMTLog.error('fetch ' + tag, chrome.runtime.lastError);
-        return reject(new Error(chrome.runtime.lastError.message));
-      }
-      if (!res) {
-        PMTLog.error('fetch ' + tag, new Error('no reply from service worker'));
-        return reject(new Error('no reply from service worker'));
-      }
-      var info = {
-        via: res.via || 'worker', status: res.status, statusText: res.statusText,
-        bytes: res.bytes, ms: res.ms, contentType: res.contentType,
-        redirectedTo: res.url !== url ? res.url : undefined,
-        error: res.error, headers: res.headers, excerpt: res.excerpt,
-        challenge: res.challenge, intercepted: res.intercepted,
-        retriedAfter: res.retriedAfter, afterTabFetch: res.afterTabFetch
-      };
-      if (pageFailed && !info.retriedAfter) {
-        info.retriedAfter = {
-          status: pageFailed.status, bytes: pageFailed.bytes,
-          challenge: pageFailed.challenge, intercepted: pageFailed.intercepted,
-          networkError: pageFailed.networkError, error: pageFailed.error,
-          excerpt: pageFailed.excerpt
-        };
-      }
-      if (res.ok) PMTLog.info('fetch ' + tag, info);
-      else PMTLog.fail('fetch ' + tag + ' rejected', info);
-      if (!res.ok) return reject(new Error(res.error || ('HTTP ' + res.status)));
-      resolve({ doc: parseHtml(res.text), url: res.url });
+  async function read(label, work) {
+    var controller = new AbortController();
+    var op = { lookupId: Date.now().toString(36) + '-' + (++lookupSequence),
+      buildId: opts.requestId, deadline: Date.now() + OPTIONAL_READ_MS };
+    var timer;
+    pending.set(op.lookupId, label);
+    progress();
+    var timeout = new Promise(function (_, reject) {
+      // Allow the worker to return its more precise timeout stage first.
+      timer = setTimeout(function () {
+        var err = new Error('timed out waiting for ' + label);
+        err.timedOut = true;
+        reject(err);
+        controller.abort(err);
+        chrome.runtime.sendMessage({ type: 'cancelLookup', lookupId: op.lookupId },
+          function () { void chrome.runtime.lastError; });
+      }, OPTIONAL_READ_MS + 500);
     });
+    try {
+      return await Promise.race([work(op, controller.signal), timeout]);
+    } catch (e) {
+      if (e && e.timedOut) {
+        timedOut.push(label + (e.stage ? ' (' + e.stage + ')' : ''));
+        PMTLog.warn('optional lookup timed out', { label: label, stage: e.stage, budgetMs: OPTIONAL_READ_MS });
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      pending.delete(op.lookupId);
+      progress();
+    }
+  }
+  return { read: read, timedOut: timedOut, finish: function () { clearTimeout(progressTimer); } };
+}
+
+function askWorker(op, signal, message) {
+  signal.throwIfAborted();
+  return new Promise(function (resolve, reject) {
+    chrome.runtime.sendMessage(Object.assign({}, message, op), function (res) {
+      var err = chrome.runtime.lastError;
+      if (signal.aborted) return reject(signal.reason);
+      if (err || !res) return reject(new Error(err ? err.message : 'no reply from service worker'));
+      if (res.timedOut || res.cancelled) {
+        return reject(Object.assign(new Error(res.error), { timedOut: res.timedOut, stage: res.stage }));
+      }
+      resolve(res);
+    });
+  });
+}
+
+// Read HLTV directly first. A challenge or network error gets the remaining
+// time in the shared tab. Liquipedia goes through the worker from the start.
+function fetchDoc(url, label, reads) {
+  return reads.read(label, async function (op, signal) {
+    var t0 = Date.now(), tag = label + ' <- ' + url;
+    var pageFailed = null;
+    if (url.indexOf('https://www.hltv.org/') === 0) {
+      try {
+        var r = await fetch(url, { credentials: 'include', signal: signal });
+        var text = await r.text();
+        signal.throwIfAborted();
+        var info = { via: 'page', status: r.status, bytes: text.length, ms: Date.now() - t0 };
+        var challenge = /just a moment|verify you are human|checking your browser/i.test(text);
+        if (r.ok && !challenge) {
+          PMTLog.info('fetch ' + tag, info);
+          return { doc: parseHtml(text), url: r.url };
+        }
+        pageFailed = Object.assign(info, { challenge: challenge, intercepted: r.ok,
+          excerpt: text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400) });
+      } catch (e) {
+        signal.throwIfAborted();
+        pageFailed = { via: 'page', status: 0, ms: Date.now() - t0, networkError: true, error: String(e.message || e) };
+      }
+    }
+    var res = await askWorker(op, signal, { type: 'fetchText', url: url, viaTab: !!pageFailed });
+    var details = {
+      via: res.via || 'worker', status: res.status, statusText: res.statusText,
+      bytes: res.bytes, ms: res.ms, contentType: res.contentType,
+      redirectedTo: res.url !== url ? res.url : undefined,
+      error: res.error, headers: res.headers, excerpt: res.excerpt,
+      challenge: res.challenge, intercepted: res.intercepted,
+      retriedAfter: res.retriedAfter || pageFailed, afterTabFetch: res.afterTabFetch
+    };
+    if (!res.ok) {
+      PMTLog.fail('fetch ' + tag + ' rejected', details);
+      throw new Error(res.error || ('HTTP ' + res.status));
+    }
+    PMTLog.info('fetch ' + tag, details);
+    return { doc: parseHtml(res.text), url: res.url };
   });
 }
 
@@ -125,20 +163,24 @@ function parseHtml(text) {
 
 /* --------------------------------------------------- liquipedia link cache */
 
-function liquipediaCacheKey(kind, hltvUrl) {
-  return 'lp:' + kind + ':' + hltvUrl;
+function liquipediaCacheKey(kind, hltvUrl, name) {
+  return 'lp:' + kind + ':' + (hltvUrl || 'name:' + String(name || '').toLowerCase());
 }
 
 function cacheGet(key) {
   return new Promise(function (resolve) {
-    chrome.storage.local.get([key], function (v) { resolve(v[key] || ''); });
+    chrome.storage.local.get([key], function (v) {
+      resolve(chrome.runtime.lastError || !v ? '' : v[key] || '');
+    });
   });
 }
 
 function cacheSet(key, value) {
   var patch = {};
   patch[key] = value;
-  chrome.storage.local.set(patch);
+  chrome.storage.local.set(patch, function () {
+    if (chrome.runtime.lastError) PMTLog.warn('Liquipedia cache write failed', { key: key });
+  });
 }
 
 function cacheForget(key) {
@@ -147,64 +189,51 @@ function cacheForget(key) {
   });
 }
 
-/*
- * Resolve an HLTV entity to its Liquipedia page, remembering the answer.
- *
- * `forget` is an emptied box in the panel. Clearing one and hitting Regenerate
- * reads as "I do not want this page" - so the remembered answer is thrown away
- * and the search runs again from scratch, exactly as it would for a team being
- * seen for the first time. Reloading the same remembered link, which is what it
- * used to do, is the one thing that cannot be what was meant by clearing it.
- */
-function liquipediaUrlFor(kind, hltvUrl, searchName, override, forget) {
-  var key = liquipediaCacheKey(kind, hltvUrl);
+// Existing positive entries are URL strings. A rejected page or empty result
+// temporarily replaces the entry. Never accept a similarly named roster.
+function cacheMiss(kind, hltvUrl, name, reason) {
+  cacheSet(liquipediaCacheKey(kind, hltvUrl, name),
+    { name: name, retryAt: Date.now() + MISS_TTL_MS, reason: reason });
+  return null;
+}
+
+function liquipediaUrlFor(kind, hltvUrl, searchName, override, forget, reads) {
+  var key = liquipediaCacheKey(kind, hltvUrl, searchName);
+  var label = 'liquipedia ' + kind;
   if (override) {
-    PMTLog.info('liquipedia ' + kind + ' from panel override', { name: searchName, url: override });
+    PMTLog.info(label + ' from panel override', { name: searchName, url: override });
     cacheSet(key, override);
     return Promise.resolve(override);
   }
-  var remembered = forget
-    ? cacheForget(key).then(function () {
-        PMTLog.info('liquipedia ' + kind + ' box cleared - forgetting the saved page and searching again',
-          { name: searchName, key: key });
-        return '';
-      })
-    : cacheGet(key);
-  return remembered.then(function (hit) {
-    if (hit) {
-      PMTLog.info('liquipedia ' + kind + ' cache hit', { name: searchName, key: key, url: hit });
+  var searched = false;
+  return reads.read(label + ' search ' + searchName, async function (op, signal) {
+    if (forget) await cacheForget(key);
+    var hit = forget ? '' : await cacheGet(key);
+    signal.throwIfAborted();
+    if (typeof hit === 'string' && hit) {
+      PMTLog.info(label + ' cache hit', { name: searchName, key: key, url: hit });
       return hit;
     }
-    if (!searchName) {
-      PMTLog.warn('liquipedia ' + kind + ' skipped', { reason: 'no name to search for', key: key });
+    if (hit && hit.name === searchName && hit.retryAt > Date.now()) {
+      PMTLog.info(label + ' search on cooldown', hit);
       return '';
     }
-    PMTLog.info('liquipedia ' + kind + ' cache miss, searching', { name: searchName });
-    return searchInTab(kind, searchName).then(function (res) {
-      if (res.url) {
-        PMTLog.info('liquipedia ' + kind + ' search hit',
-          { name: searchName, url: res.url, via: res.via, trace: res.trace });
-        cacheSet(key, res.url);
-      } else {
-        PMTLog.warn('liquipedia ' + kind + ' search found nothing',
-          { name: searchName, via: res.via, error: res.error, trace: res.trace });
-      }
-      return res.url;
-    });
-  });
-}
-
-// The search runs in a background tab: a service-worker fetch gets a captcha
-// that it can never solve, because solving one needs a browser running the
-// page's JavaScript.
-function searchInTab(kind, name) {
-  return new Promise(function (resolve) {
-    chrome.runtime.sendMessage({ type: 'search', kind: kind, name: name }, function (res) {
-      if (chrome.runtime.lastError) {
-        return resolve({ url: '', via: 'error', error: chrome.runtime.lastError.message });
-      }
-      resolve(res || { url: '', via: 'error', error: 'no reply from service worker' });
-    });
+    if (!searchName) return '';
+    PMTLog.info(label + ' cache miss, searching', { name: searchName });
+    searched = true;
+    var res = await askWorker(op, signal, { type: 'search', kind: kind, name: searchName });
+    if (res.url) {
+      PMTLog.info(label + ' search hit', { name: searchName, url: res.url, via: res.via, trace: res.trace });
+      cacheSet(key, res.url);
+    } else {
+      PMTLog.warn(label + ' search found nothing',
+        { name: searchName, via: res.via, error: res.error, trace: res.trace });
+      cacheMiss(kind, hltvUrl, searchName, 'no search result');
+    }
+    return res.url || '';
+  }).catch(function (e) {
+    if (searched && e.timedOut) cacheMiss(kind, hltvUrl, searchName, 'search timed out');
+    throw e;
   });
 }
 
@@ -619,6 +648,7 @@ function generate(opts) {
     t2: !!opts.fromPanel && !overrides.t2
   };
 
+  var reads = optionalReads(opts);
   var notes = [];
   var result = null;   // what opts.onDone is handed at the end
   var soft = function (label) {
@@ -632,7 +662,7 @@ function generate(opts) {
   status('Fetching event, Liquipedia and overtime details…');
 
   var eventPage = d.event.url
-    ? fetchDoc(d.event.url, 'hltv event').then(function (r) {
+    ? fetchDoc(d.event.url, 'hltv event', reads).then(function (r) {
         var ev = readEventPage(r.doc);
         PMTLog.info('hltv event parsed', {
           setting: ev.setting, teamsInDirectory: Object.keys(ev.directory).length
@@ -642,10 +672,10 @@ function generate(opts) {
       }).catch(soft('HLTV event page'))
     : Promise.resolve(null);
 
-  var lpEvent = liquipediaUrlFor('event', d.event.url, d.event.name, overrides.event, forget.event)
+  var lpEvent = liquipediaUrlFor('event', d.event.url, d.event.name, overrides.event, forget.event, reads)
     .then(function (url) {
       if (!url) { notes.push('no Liquipedia event page found'); return null; }
-      return fetchDoc(url, 'liquipedia event').then(function (r) {
+      return fetchDoc(url, 'liquipedia event', reads).then(function (r) {
         var kind = liquipediaPageKind(r.doc);
         // an event that resolved to a team page would put that team's streams
         // and a bracket that is not this one into the thread; as with teams,
@@ -656,7 +686,7 @@ function generate(opts) {
           });
           notes.push('Liquipedia event link was ' + describeKind(kind) +
                      ' (' + (lpPageTitle(r.doc) || url) + '), ignored');
-          return cacheForget(liquipediaCacheKey('event', d.event.url)).then(function () { return null; });
+          return cacheMiss('event', d.event.url, d.event.name, 'wrong page type');
         }
         return { url: url, doc: r.doc };
       });
@@ -665,13 +695,13 @@ function generate(opts) {
   var lpTeams = [0, 1].map(function (i) {
     var name = d.teams[i].name;
     return liquipediaUrlFor('team', d.teams[i].urlPlain, name, overrides[i ? 't2' : 't1'],
-                            forget[i ? 't2' : 't1'])
+                            forget[i ? 't2' : 't1'], reads)
       .then(function (url) {
         if (!url) {
           notes.push('no Liquipedia page for ' + name);
           return null;
         }
-        return fetchDoc(url, 'liquipedia team ' + name).then(function (r) {
+        return fetchDoc(url, 'liquipedia team ' + name, reads).then(function (r) {
           /*
            * Is this actually a team? A tournament page has an infobox with a
            * name and socials in it, so it parses cleanly into a team that never
@@ -697,9 +727,7 @@ function generate(opts) {
             });
             notes.push('Liquipedia link for ' + name + ' was ' + describeKind(kind) +
                        ' (' + (lpPageTitle(r.doc) || url) + '), ignored');
-            // do not remember it, or every future run repeats the mistake
-            return cacheForget(liquipediaCacheKey('team', d.teams[i].urlPlain))
-              .then(function () { return null; });
+            return cacheMiss('team', d.teams[i].urlPlain, name, 'wrong page type');
           }
           var parsed = parseTeamPage(r.doc, url);
           if (!isMatchingTeam(name, parsed.name)) {
@@ -714,11 +742,7 @@ function generate(opts) {
               ' (' + parsed.name + '), using HLTV data'
             );
 
-            return cacheForget(
-              liquipediaCacheKey('team', d.teams[i].urlPlain)
-            ).then(function () {
-              return null;
-            });
+            return cacheMiss('team', d.teams[i].urlPlain, name, 'team name mismatch');
           }
           PMTLog.info('liquipedia team parsed ' + name, teamSummary(parsed));
           if (parsed.links.blocked.length) {
@@ -748,7 +772,7 @@ function generate(opts) {
     hltvTeamRoles = Promise.all([0, 1].map(function (i) {
       var url = d.teams[i] && d.teams[i].urlPlain;
       if (!url) return Promise.resolve(null);
-      return fetchDoc(url, 'hltv team ' + d.teams[i].name).then(function (r) {
+      return fetchDoc(url, 'hltv team ' + d.teams[i].name, reads).then(function (r) {
         var roles = scrapeRoles(r.doc);
         PMTLog.info('hltv team roles ' + d.teams[i].name, {
           byId: roles.byId, byNick: roles.byNick,
@@ -768,7 +792,7 @@ function generate(opts) {
   });
   PMTLog.info('overtime maps to fetch', otMaps.map(function (m) { return m.name; }));
   var overtimePages = Promise.all(otMaps.map(function (m) {
-    return fetchDoc(m.statsUrl, 'mapstats ' + m.name)
+    return fetchDoc(m.statsUrl, 'mapstats ' + m.name, reads)
       .then(function (r) {
         var ot = scrapeOvertimes(r.doc);
         PMTLog.info('overtime parsed ' + m.name, {
@@ -786,7 +810,12 @@ function generate(opts) {
       .catch(soft('overtime for ' + m.name));
   }));
 
-  Promise.all([getSettings(), eventPage, lpEvent, lpTeams[0], lpTeams[1], overtimePages, hltvTeamRoles])
+  var settingsRead = reads.read('extension settings', getSettings).catch(function () {
+    // The scheduled job already has its destination. On a manual run, avoid
+    // opening a default subreddit if the user's settings could not be read.
+    return Object.assign({}, DEFAULTS, { autoOpen: false });
+  });
+  Promise.all([settingsRead, eventPage, lpEvent, lpTeams[0], lpTeams[1], overtimePages, hltvTeamRoles])
     .then(function (r) {
       var settings = r[0], ev = r[1], lpe = r[2], lp1 = r[3], lp2 = r[4], ots = r[5];
       if (r[6]) {
@@ -931,6 +960,8 @@ function generate(opts) {
     })
     .then(function () {
       busy = false;
+      reads.finish();
+      if (result) result.timedOut = reads.timedOut;
       PMTLog.info('run finished', PMTLog.counts());
       PMTLog.save();
       refreshDiagnostics();
@@ -1117,6 +1148,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       postMatchUrl: msg.postMatchUrl || '',
       noOpen: true,
       scheduled: msg.jobId,
+      requestId: msg.requestId,
       onDone: function (res) {
         awake.release();
         chrome.runtime.sendMessage(Object.assign({ type: isUpdate ? 'scheduledRegenerated' : 'scheduledThread',
