@@ -105,7 +105,7 @@ var closeTimer = null;
 var TAB_IDLE_MS = 10000;
 var queue = Promise.resolve();
 var lastSearchAt = 0;
-var LOOKUP_TIMEOUT_MS = 25000;
+if (typeof importScripts === 'function') importScripts('team-rules.js', 'settings.js');
 var lookups = new Set();
 var scheduledOwners = new Map();
 
@@ -774,7 +774,8 @@ async function handleLookup(msg, sender) {
   var start = Date.now();
   var op = { id: msg.lookupId, buildId: msg.buildId, senderId: sender.tab && sender.tab.id,
     stage: 'checking build', controller: new AbortController(),
-    deadline: Math.min(msg.deadline || Infinity, start + LOOKUP_TIMEOUT_MS) };
+    deadline: Math.min(Number(msg.deadline) || start + PMTSettings.defaults.lookupSeconds * 1000,
+      start + PMTSettings.bounds.lookupSeconds[1] * 1000) };
   lookups.add(op);
   var timer = setTimeout(function () { expireLookup(op); }, Math.max(0, op.deadline - start));
   try {
@@ -801,6 +802,12 @@ async function handleLookup(msg, sender) {
 /* ---------------------------------------------------------------- messaging */
 
 chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+  if (msg && msg.type === 'openTeamSettings') {
+    var href = chrome.runtime.getURL('src/options.html#teams');
+    chrome.tabs.create({ url: href });
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg && msg.type === 'openTab') {
     tabEdit(function (cb) {
       chrome.tabs.create({ url: msg.url, index: (sender.tab ? sender.tab.index + 1 : undefined) }, cb);
@@ -823,10 +830,12 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
 chrome.action.onClicked.addListener(function (tab) {
   if (tab && /^https:\/\/www\.hltv\.org\/matches\//.test(tab.url || '')) {
     chrome.tabs.sendMessage(tab.id, { type: 'generate' });
+  } else {
+    chrome.runtime.openOptionsPage();
   }
 });
 
-// Scheduled match workflows: PMT alone, or LMT updates followed by PMT and a link back.
+// Scheduled match workflows can run either thread alone or link both together.
 // Shares this file's tab helpers, so it is loaded last.
 if (typeof importScripts === 'function') {
   importScripts('scheduler.js');

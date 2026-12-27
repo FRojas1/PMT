@@ -73,13 +73,13 @@ var PMTLog = (function () {
       });
       return out.join('\n');
     },
-    save: function () {
+    save: function (limit) {
       if (typeof chrome === 'undefined' || !chrome.storage) return;
       var snapshot = { at: new Date(startedAt || now()).toISOString(), label: runLabel, entries: entries };
       chrome.storage.local.get(['pmt:logs'], function (v) {
         var logs = (v && v['pmt:logs']) || [];
         logs.push(snapshot);
-        chrome.storage.local.set({ 'pmt:logs': logs.slice(-5) });   // keep the last five runs
+        chrome.storage.local.set({ 'pmt:logs': logs.slice(-(limit || 5)) });
       });
     }
   };

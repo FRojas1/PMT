@@ -229,7 +229,10 @@
         if (current === normText(job.newBody) && normText(f.text.textContent) === normText(job.newBody)) {
           return { ok: true, unchanged: !readVerification() }; // server-supplied Markdown
         }
-        if (current !== normText(job.originalBody)) {
+        // An explicit override permits replacing an earlier saved manual edit.
+        // Never overwrite an unsaved draft or a field that changes while opening.
+        if (current !== normText(job.originalBody) &&
+            (job.protectEdits !== false || current !== normText(f.text.textContent))) {
           return { ok: false, permanent: true, error: 'Reddit body was manually changed; refusing to overwrite' };
         }
         if (readVerification()) {
@@ -247,10 +250,10 @@
           if (!ready) throw new Error('Reddit edit form did not become ready');
           // Re-check after opening: Reddit's script or a person may have changed
           // the field while we waited for the native editor.
-          if (normText(ready.text.value) !== normText(job.originalBody)) {
+          if (normText(ready.text.value) !== current) {
             return { ok: false, permanent: true, error: 'Reddit body was manually changed; refusing to overwrite' };
           }
-          if (captchaShown()) throw new Error('Reddit requires a CAPTCHA before editing');
+          if (captchaShown()) return { ok: false, permanent: true, error: 'Reddit requires a CAPTCHA before editing' };
           var before = formErrors(ready);
           fill(ready.text, job.newBody);
           ready.save.click();
@@ -258,7 +261,8 @@
         });
       }
       Promise.resolve().then(doEdit).catch(function (e) {
-        return { ok: false, error: String((e && e.message) || e), permanent: false };
+        var message = String((e && e.message) || e);
+        return { ok: false, error: message, permanent: /captcha|logged (in|out)|sign in/i.test(message) };
       }).then(function (r) {
         if (r.reloading) return; // the next page load performs the read-back
         clearVerification();
@@ -276,8 +280,8 @@
   var wanted = (hash['pmt-flair'] || '').trim();
   var jobId = hash['pmt-job'] || '';
 
-  var DEFAULT_SELECTOR = '.linkflair.linkflair-discussion.linkflair-esports > .linkflairlabel';
-  var DEFAULT_APPLY = '#newlink-flair-dropdown > form > button';
+  var DEFAULT_SELECTOR = PMTSettings.defaults.flairSelector;
+  var DEFAULT_APPLY = PMTSettings.defaults.flairApplySelector;
   var OPEN_SELECTOR = '.flairselect-btn';
   var TIMEOUT = 10000;
 
@@ -356,7 +360,8 @@
       settings.flairSelector = '';
       return false;
     }
-    if (!n || !visible(n)) return false;
+    if (!n || !visible(n) || !n.closest('[class*="flair"], [id*="flair"]') ||
+        n.closest('button[type="submit"],input[type="submit"],a[href]')) return false;
     click(n);
     return true;
   }
@@ -432,6 +437,7 @@
       return 'skipped';
     }
     if (!btn || !visible(btn)) return 'missing';
+    if (!btn.closest('[class*="flair"], [id*="flair"]') || btn.closest('a[href]')) return 'refused';
     var form = btn.closest('form');
     if (form && (form.id === 'newlink' ||
                  form.querySelector('input[name="title"], textarea[name="text"]'))) {
@@ -672,9 +678,17 @@
         }
         trace('picking the flair', { wanted: wanted });
         return pickFlair().then(function (picked) {
+          if (!picked && job.allowNoFlair && !flairOnForm()) {
+            trace('continuing without flair by preference');
+            return fillAndSubmit(f, job);
+          }
           if (!picked) return stop('flair', 'the "' + wanted + '" flair could not be selected', flairScene());
           trace('flair picked', { how: flairHow });
           return waitFor(flairStuck, 8000).then(function (stuck) {
+            if (!stuck && job.allowNoFlair && !flairOnForm()) {
+              trace('continuing without flair by preference');
+              return fillAndSubmit(f, job);
+            }
             if (!stuck) {
               return stop('flair', 'the flair did not stick - the form shows "' + (flairOnForm() || 'none') + '"',
                           flairScene());
@@ -688,18 +702,15 @@
   }
 
 
-  // Replies to the thread are kept out of the poster's inbox. A nicety, not a
-  // condition: if reddit's form has no such box, or it will not untick, the
-  // thread still goes up and the job log says which.
-  function disableInboxReplies(form) {
+  function setInboxReplies(form, enabled) {
     var box = form.querySelector('input[type="checkbox"][name="sendreplies"]');
     if (!box) return 'no box on the form';
-    if (box.checked) box.click();
-    return box.checked ? 'still ticked' : 'off';
+    if (box.checked !== !!enabled) box.click();
+    return box.checked === !!enabled ? (enabled ? 'on' : 'off') : 'unchanged';
   }
 
   function fillAndSubmit(f, job) {
-    trace('inbox replies: ' + disableInboxReplies(f.form));
+    trace('inbox replies: ' + setInboxReplies(f.form, job.inboxReplies));
     fill(f.title, job.title);
     fill(f.text, job.body);
     if (f.title.value !== job.title || f.text.value !== job.body) {
@@ -708,6 +719,7 @@
     }
     trace('title and body filled in', { titleLength: job.title.length, bodyLength: job.body.length });
     if (captchaShown()) return stop('captcha', 'reddit wants a captcha - solve it and press submit');
+    if (!document.body.classList.contains('loggedin')) return stop('login', 'Reddit sign-in could not be verified');
     if (job.holdReason) return stop('held', 'ready for review - ' + job.holdReason);
     if (!job.autoSubmit) return stop('ready', 'ready for review - press submit (auto-submit is off)');
     return ask({ type: 'scheduledSubmitClicking', jobId: jobId }).then(function (r) {
@@ -731,7 +743,7 @@
     // it opened, so ask before treating it as manual.
     ask({ type: 'scheduledJobForSubmit', jobId: null, page: pageInfo() }).then(function (job) {
       if (job.ok) return runScheduled(job);
-      if (!wanted) return;
+      if (!wanted && !hash['pmt-manual']) return;
       // the fallbacks in attempt() are written for old reddit's markup and have
       // no business clicking about in anything else
       if (!document.getElementById('newlink')) {
@@ -739,14 +751,15 @@
         return;
       }
       
-      waitFor(function () {
-        return document.querySelector(
-          '#newlink input[type="checkbox"][name="sendreplies"]'
-        );
-      }, 10000).then(function (checkbox) {
-        if (checkbox && checkbox.checked) checkbox.click();
+      chrome.storage.sync.get({ inboxReplies: PMTSettings.defaults.inboxReplies }, function (v) {
+        if (chrome.runtime.lastError || !v) return;
+        waitFor(function () {
+          return document.querySelector('#newlink input[type="checkbox"][name="sendreplies"]');
+        }, 10000).then(function (checkbox) {
+          if (checkbox) setInboxReplies(checkbox.form || document.getElementById('newlink'), v.inboxReplies);
+        });
       });
-
+      if (!wanted) return;
       pickFlair();
 
     });

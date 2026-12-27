@@ -1,112 +1,110 @@
 <!doctype html>
-<meta charset="utf-8">
-<title>HLTV Post-Match Thread - options</title>
-<style>
-  body { font: 14px/1.5 Arial, sans-serif; max-width: 640px; margin: 32px auto; padding: 0 16px; }
-  h1 { font-size: 18px; }
-  label { display: block; margin: 18px 0 4px; font-weight: 600; }
-  input[type=text], textarea { width: 100%; box-sizing: border-box; padding: 7px 9px;
-    border: 1px solid #bbb; border-radius: 3px; font: 13px/1.4 Consolas, monospace; }
-  textarea { min-height: 180px; }
-  .hint { font-size: 12px; color: #666; margin-top: 4px; }
-  button { margin-top: 18px; padding: 8px 18px; font-weight: 600; cursor: pointer; }
-  #status, #cacheStatus { margin-left: 12px; color: #227722; }
-  .run { border: 1px solid #ddd; border-radius: 4px; padding: 8px 10px; margin-bottom: 8px; }
-  .run h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
-  .run .meta { font-size: 12px; color: #666; }
-  .run .bad { color: #c0392b; font-weight: 600; }
-  .run button { margin-top: 6px; padding: 4px 10px; font-size: 12px; }
-  .run pre { max-height: 220px; overflow: auto; background: #f6f6f7; padding: 8px;
-             font-size: 11px; line-height: 1.35; margin: 6px 0 0; display: none; }
-  .run pre.open { display: block; }
-  input[type=number] { width: 90px; padding: 6px 8px; border: 1px solid #bbb; border-radius: 3px;
-    font: 13px/1.4 Consolas, monospace; }
-  .job .state { display: inline-block; padding: 1px 7px; border-radius: 9px; font-size: 11px;
-    font-weight: 600; color: #fff; background: #777; margin-right: 6px; }
-  .job .state.watching, .job .state.generating, .job .state.submitting { background: #5b4a9c; }
-  .job .state.posted { background: #2d7d46; }
-  .job .state.attention, .job .state.failed { background: #c0392b; }
-  .job .err { color: #c0392b; font-size: 12px; margin-top: 4px; }
-  .job .thread { margin-top: 8px; font-weight: 600; }
-</style>
-
-<h1>HLTV Post-Match Thread</h1>
-
-<label for="subreddit">Subreddit</label>
-<input type="text" id="subreddit">
-<div class="hint">The submit page opened after generating: old.reddit.com/r/&lt;this&gt;/submit</div>
-
-<label><input type="checkbox" id="autoOpen"> Open the reddit submit page automatically</label>
-
-<label for="flair">Post flair</label>
-<input type="text" id="flair">
-<div class="hint">
-  Applied on the submit page. Leave empty to skip. A toast in the corner of the submit
-  page reports whether it worked.
-</div>
-
-<label for="flairSelector">Flair element selector (advanced)</label>
-<input type="text" id="flairSelector">
-<div class="hint">
-  CSS selector for the flair to click, after the picker is opened with
-  <code>.flairselect-btn</code>. Clear it to fall back to matching the flair name above
-  against the picker's labels.
-</div>
-
-<label for="flairApplySelector">Flair apply button (advanced)</label>
-<input type="text" id="flairApplySelector">
-<div class="hint">
-  Clicked after the flair is picked, to commit it. Clear it to skip. A button that turns
-  out to belong to the post's own form is never clicked, whatever this says.
-</div>
-
-<label for="logos">Team logo flair overrides</label>
-<textarea id="logos" spellcheck="false"></textarea>
-<div class="hint">
-  One per line, <code>HLTV team name = flair slug</code>. The body renders a team's flag as
-  <code>[flag](#&lt;slug&gt;-logo)</code>. <code>src/teams.js</code> is generated from the
-  subreddit stylesheet and the Valve ranking's top 200 &mdash; a team that has no flair there
-  falls back to its country/region anchor (<code>[&#127466;&#127482;](#lang-eu)</code>), which is
-  what the sample threads do. Use this box to add a team the generated table missed, or to
-  correct one of its heuristic matches.
-</div>
-
-<label for="checkMinutes">Scheduled threads: check the match every (minutes)</label>
-<input type="number" id="checkMinutes" min="0.5" max="30" step="0.5">
-<div class="hint">
-  Each match uses one background HLTV tab. Distant matches are checked every half hour
-  or sooner if a thread is due. A posted LMT checks for a missing veto once a minute
-  starting 5 minutes before the match, regardless of this setting.
-</div>
-
-<label><input type="checkbox" id="autoSubmit"> Submit scheduled threads automatically</label>
-<div class="hint">
-  Off: a scheduled run still waits for the match, builds the thread and fills in the submit
-  page with the flair applied, but stops before <em>submit</em> and leaves the tab for you.
-  Either way it never touches a captcha - if reddit shows one, the tab waits for you.
-</div>
-
-<button id="save">Save</button><span id="status"></span>
-
-<h1 style="margin-top:36px">Scheduled threads</h1>
-<p class="hint" style="margin:0 0 8px">
-  Schedule a PMT alone, or schedule a live discussion to include both LMT and PMT.
-  The LMT is scheduled for 30 minutes before the match. It adds the veto when available,
-  marks Map 1 LIVE when HLTV reports the start, updates after maps and links to the PMT
-  when the match ends. Finished entries are kept for a week.
-</p>
-<div id="jobs"></div>
-
-<h1 style="margin-top:36px">Diagnostics</h1>
-<p class="hint" style="margin:0 0 8px">
-  The last five runs appear here, newest first. Logs include lookup timeouts,
-  cache decisions and short excerpts from failed requests. For an interrupted build,
-  use <strong>Copy log</strong> under Scheduled threads to see the last pending requests.
-  <strong>Forget Liquipedia links</strong> also clears the 15-minute search cooldown.
-</p>
-<div id="runs"></div>
-<button id="clearLogs">Clear logs</button>
-<button id="clearCache">Forget Liquipedia links</button>
-<span id="cacheStatus"></span>
-
-<script src="options.js"></script>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PMT · Settings</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <header class="top">
+    <div class="top-inner">
+      <div class="brand">
+        <svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="#6048d9"/>
+          <path fill="white" d="M8 9h20v14a2 2 0 0 1-2 2H15l-5 4v-4a2 2 0 0 1-2-2z"/>
+          <path d="M13 14h10m-10 5h6" stroke="#6048d9" stroke-width="2.6" stroke-linecap="round"/>
+        </svg>
+        <span>PMT</span><span class="divider"></span><span class="brand-label">Settings</span>
+        <span id="version"></span>
+      </div>
+      <div class="actions">
+        <span id="status" role="status" aria-live="polite">Loading…</span>
+        <button id="discard" class="plain" hidden>Discard</button>
+        <button id="save" class="primary" disabled>Save changes</button>
+      </div>
+    </div>
+  </header>
+  <div class="shell">
+    <nav id="nav" aria-label="Settings"></nav>
+    <main>
+      <div id="previewBanner" class="notice" hidden>Offline preview · Changes stay in this tab. The extension and Reddit are disconnected.</div>
+      <div id="message" class="notice" role="alert" hidden></div>
+      <div id="pages" hidden>
+        <section id="page-general"></section>
+        <section id="page-scheduler"></section>
+        <section id="page-live"></section>
+        <section id="page-post"></section>
+        <section id="page-teams">
+          <div class="panel team-panel">
+            <div class="toolbar">
+              <input id="teamSearch" type="search" aria-label="Search teams or aliases" placeholder="Search teams or aliases">
+              <button id="addTeam" class="primary">+ Add team</button>
+            </div>
+            <div class="table-wrap">
+              <table class="teams">
+                <thead><tr><th>HLTV team</th><th>Alternative names</th><th>Reddit name</th><th>Logo</th><th><span class="sr">Actions</span></th></tr></thead>
+                <tbody id="teamRows"></tbody>
+              </table>
+              <p id="noTeam" class="empty" hidden>No matching teams.</p>
+            </div>
+            <div class="toolbar team-bottom">
+              <span class="hint" id="teamCount"></span>
+              <div class="actions">
+                <button id="exportTeams">Export teams</button>
+                <button id="importTeams">Import teams</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel" id="matchTest">
+            <h2>Check a match</h2>
+            <p class="hint">Compare two spellings with your current aliases before saving.</p>
+            <div class="compare">
+              <input type="text" id="matchA" aria-label="HLTV spelling" placeholder="Inner Circle" maxlength="100">
+              <input type="text" id="matchB" aria-label="Liquipedia spelling" placeholder="IC Esports" maxlength="100">
+              <output id="matchResult" aria-live="polite">Enter two names</output>
+            </div>
+          </div>
+        </section>
+        <section id="page-content"></section>
+        <section id="page-notifications"></section>
+        <section id="page-advanced"></section>
+        <section id="page-jobs"><div id="jobs"></div></section>
+        <section id="page-diagnostics">
+          <div class="panel"><div class="toolbar">
+            <div class="actions"><button id="clearLogs">Clear logs</button><button id="clearCache">Forget Liquipedia links</button></div>
+            <span id="cacheStatus" role="status"></span>
+          </div>
+          <p class="hint">Forgetting links also clears failed search cooldowns. Saved team rules and pinned pages stay in place.</p></div>
+          <div id="runs"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <dialog id="teamDialog" aria-labelledby="teamTitle">
+    <form id="teamForm">
+      <h2 id="teamTitle">Add team</h2>
+      <p class="hint" id="teamIntro">Use the name shown on HLTV. PMT checks every spelling against Liquipedia.</p>
+      <label>HLTV team name<input id="teamName" type="text" maxlength="100" required placeholder="Inner Circle"></label>
+      <label>Alternative names<input id="teamAliases" type="text" placeholder="IC Esports, IC" maxlength="2000"></label>
+      <p class="hint">Separate names with commas. PMT tries these spellings in order if the original lookup fails.</p>
+      <div class="pair">
+        <label>Reddit display name<input id="teamDisplay" type="text" maxlength="100" placeholder="Automatic"></label>
+        <label>Logo code<input id="teamLogo" type="text" maxlength="100" placeholder="Automatic"></label>
+      </div>
+      <label>Liquipedia team page<input id="teamUrl" type="url" maxlength="600" placeholder="https://liquipedia.net/counterstrike/…"></label>
+      <label class="inline"><input id="teamSkip" type="checkbox"> Skip Liquipedia for this team</label>
+      <p class="hint">A pinned page must still match a team name. Display names only change the generated thread.</p>
+      <div class="notice error" id="teamError" role="alert" hidden></div>
+      <div class="actions modal-actions">
+        <button type="button" class="plain" id="teamCancel">Cancel</button><button class="primary" id="teamApply" type="submit">Apply</button>
+      </div>
+    </form>
+  </dialog>
+  <input id="importFile" type="file" accept=".json,application/json" hidden>
+  <script src="team-rules.js"></script>
+  <script src="settings.js"></script>
+  <script src="options.js"></script>
+  <script src="options-history.js"></script>
+</body>
+</html>

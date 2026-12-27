@@ -1,21 +1,67 @@
 # HLTV → r/GlobalOffensive Post-Match Thread — new format
 
-Chrome/Edge extension, same button and reddit flow as the old-format one, but it
-renders the new thread layout and pulls event, team and bracket detail from
-Liquipedia.
-
-The old-format build is kept unchanged at `../../old_format/extension/` (and its
-working copy at `../../extension/`). The two are independent — load whichever you
-want, or both, though they inject the same button so run one at a time.
+The desktop extension for Chrome, Edge and Firefox builds live match discussions
+(LMTs) and post-match threads (PMTs) from HLTV and Liquipedia. The
+[old-format extension](../old_format/extension/) is independent. Run only one
+at a time because both inject controls into HLTV.
 
 ## Install
 
-1. `chrome://extensions` → enable **Developer mode**.
-2. **Load unpacked** → pick this `extension/` folder.
-3. Open an HLTV match page. Use **Live Match Discussion Thread** or
-   **Post-Match Thread** to generate a thread manually. **Schedule Live Match
-   Discussion** schedules both threads. **Schedule Post-Match Thread** schedules
-   only the PMT. See [Scheduled posting](#scheduled-posting).
+1. In Chrome or Edge, enable **Developer mode** on the extensions page and
+   **Load unpacked** from [extension/](./extension/). In Firefox, use
+   `about:debugging` → **This Firefox** → **Load Temporary Add-on** and select
+   [manifest.json](./extension/manifest.json).
+2. Open settings from the add-on manager or click the toolbar icon away from an
+   HLTV match page. For testing, turn off both **Scheduler** submission switches
+   and save a test destination in **General** before scheduling.
+3. On HLTV, use the manual generation buttons to review a draft or schedule
+   a live discussion, a post-match thread or both. See the [user guide](../README.md).
+
+## Settings, team identity and scheduling (2.8.0)
+
+The [2.8.0 source update](./PMT-2.8.0.md) keeps the Firefox ID, permissions
+and update URL unchanged. The [signed XPI](../PMT-Firefox.xpi) and
+[update feed](../updates.json) both target 2.8.0.
+
+- **Preferences.** [settings.js](./extension/src/settings.js) centralizes defaults,
+  validation and migration. The old `autoSubmit` value initializes both
+  `autoSubmitLive` and `autoSubmitPost` (both on for new installs). Valid logo
+  overrides migrate into the team editor. Invalid legacy fields are flagged for
+  review with automatic submission off in the draft. **Save changes** writes
+  preferences and size-checked team batches to sync storage. Jobs, submission
+  records, caches and logs remain local and are excluded from exports.
+- **Team identity.** [team-rules.js](./extension/src/team-rules.js) replaces
+  the alias table in the Liquipedia parser. Each build uses one normalized
+  index for roster validation, bracket opponents and logos. The built-ins
+  include WhiteBIT ↔ WBT. Ambiguous aliases are rejected; display names
+  affect output only. A pinned page must pass the same identity check.
+  **Skip Liquipedia** bypasses team lookup.
+- **Settings UI.** [options.js](./extension/src/options.js) stages edits,
+  imports and restores until saved. **Apply** changes only the team draft.
+  [options-history.js](./extension/src/options-history.js) handles jobs and
+  diagnostics. The renderer takes separate section selections for LMTs and
+  PMTs; heading and result remain, and social links require team information.
+- **Live workflow.** Pairing and linking are independent. Disabling pairing
+  skips automatic PMT creation for a new LMT without removing an explicit PMT.
+  Without a PMT or with linking off, the LMT closes with the result. Otherwise
+  the final edit waits for the confirmed PMT URL. The default live monitoring
+  limit is 18 hours after publication. Existing jobs retain their destination,
+  flair, pairing, submission state and saved deadlines.
+- **Recovery and editing.** Automatic recovery retries temporary failures
+  and can continue without optional data. Require intervention pauses the
+  affected operation; Custom exposes ten failure rules. Delayed-stat recovery
+  and final verification can be switched off independently. Auto-submit
+  switches govern initial submission, not edits. Saved manual edits are
+  protected by default; unsaved drafts remain protected in either mode.
+- **Resources and history.** Low memory mode is opt-in. It releases inactive,
+  unpinned extension-owned HLTV watchers at least five minutes from their
+  next check. Defaults are seven days for finished jobs, five generation logs
+  and 100 lines per job. Jobs needing attention stay available. Publication,
+  edit, intervention and failure alerts default on; match start and queue
+  completion default off.
+
+The implementation notes below describe default settings unless a version
+is specified. Earlier release entries document the behaviour at that release.
 
 ## What it fetches
 
@@ -26,7 +72,7 @@ Everything comes off the match page unless listed here.
 | HLTV event page | the venue for the Setting line, and a name → flag directory used to give the next bracket opponent a flag |
 | HLTV team pages ×2 | **only when the match page has no role pills** — HLTV hides `#lineups` the moment a series ends, and the IGL/AWP markers live on the team profiles instead |
 | HLTV map stats page | **only for maps that went to overtime** — the match page reports OT as a single aggregate (`(4:2)`), and the per-half split the format needs is in the round history |
-| Search ×3 | locating the Liquipedia event and team pages — Google, falling back to Brave |
+| Search | locate the Liquipedia event and team pages via Google, falling back to Brave; try the HLTV team name and then aliases in order |
 | Liquipedia event page | stream links, and the bracket for "advances to … and will face …" |
 | Liquipedia team pages ×2 | full team name, social links, roster, coach, benched players |
 
@@ -35,17 +81,13 @@ The extension stores successful Liquipedia page addresses under the HLTV URL in
 and name. The extension fetches the page contents again for every build.
 
 Empty or timed-out searches, wrong page types and mismatched team names trigger
-a 15-minute cooldown. A cooldown entry contains the search name, reason and
-retry time. A different name, an explicit panel override or a cleared field on
-manual regeneration bypasses the cooldown. An article fetch timeout leaves a
-previously saved URL intact.
+a configurable cooldown (15 minutes by default). Changing the search name or
+aliases, overriding the URL or clearing the field during manual regeneration
+bypasses the cooldown. An article fetch timeout leaves a saved URL intact.
 
-The three resolved Liquipedia URLs appear in the panel. Editing one and hitting
-**Regenerate** uses it and writes it to the cache — which is also the fallback if
-search ever fails or returns the wrong article. **Clearing** a box and hitting
-Regenerate forgets the remembered page and searches again from scratch, exactly
-as if the team were being seen for the first time; reloading the same saved link
-is the one thing emptying the box cannot have meant.
+For automatic lookups, editing a URL in the panel and clicking **Regenerate**
+supplies a correction. Clearing the field and regenerating requests a fresh
+search. Use **Teams & aliases** to change a saved pin or skip rule.
 
 ## Why everything goes through a background tab
 
@@ -406,7 +448,7 @@ placed in the lower bracket.
 ("Team Vitality"); the VRS table, veto table and stats tables use HLTV's short
 one ("Vitality"). That is what the sample does.
 
-## Deviations from `../SampleBody.md`
+## Deviations from `SampleBody.md`
 
 The renderer reproduces the sample line-for-line (215 lines) except for the
 deliberate differences below:
@@ -449,15 +491,15 @@ messages. Page contents are never logged beyond sizes and that failure excerpt.
 - **Copy diagnostics** in the panel copies the run you just did. The button
   shows a count and turns amber on warnings, red on errors, so a thread that is
   quietly missing its team information is obvious before you post it.
-- The **options page** keeps the last five runs, newest first, each with Copy
+- **Diagnostics** keeps five runs by default, newest first, each with Copy
   and Show. Use this when you notice a problem after closing the tab.
 - Everything is also in the page's devtools console, prefixed `[PMT]`.
 
 The panel's status line already names what is missing in plain words, e.g.
 `Body copied. Missing: Liquipedia event (HTTP 403); Liquipedia Spirit (HTTP 403).`
 
-**Forget Liquipedia links** in Options clears both saved URLs and failed
-lookup cooldowns. Settings and scheduled jobs are preserved.
+**Forget Liquipedia links** in Diagnostics clears cached URLs and failed
+lookup cooldowns. Pinned pages, team rules and scheduled jobs are preserved.
 
 ## Scheduled posting
 
@@ -505,19 +547,17 @@ name is missing at the start, the header shows **Map 1: LIVE**.
 
 ### Post-match threads
 
-**Schedule Post-Match Thread** keeps watching a match and posts the thread as
-soon as it is over. Nobody has to be at the keyboard. It can be clicked at any
-point: before the match starts, during it, or after it ends (in which case it
-posts straight away). The button then shows how far the job has got, and
-clicking it again cancels. The toolbar badge counts running jobs and turns into
-a red `!` when one needs you. A desktop notification says when a thread went up
-or when a job stopped.
+**Schedule Post-Match Thread** can be used before, during or after a match.
+When the match ends, the scheduler checks statistics and prepares the post.
+It either submits automatically or fills the form for review, depending on
+**Scheduler → Submit post-match threads automatically**. The toolbar badge
+counts running jobs and turns into a red `!` when one needs attention.
 
 It works like every other lookup here, in a real tab rather than a fetch
 (`src/scheduler.js`):
 
 1. **Watch.** The job gets its own inactive tab on the match page. Every
-   *Check every* minutes (1 by default; set it in Options), that tab is sent to
+   scheduled check (by default once a minute) sends that tab to
    the match again at a fresh address, `…?pmt-check=<token>`. A start time more
    than 15 minutes away is slept towards, with a look every half hour in case
    HLTV moves the match. If you close the tab, or navigate it somewhere else, a
@@ -553,12 +593,11 @@ It works like every other lookup here, in a real tab rather than a fetch
    build. A build that fails is retried twice, a minute apart.
 4. **Submit.** The old.reddit submit page opens in a background tab. The title
    goes in the query string, as in the manual flow. The body is fetched from the
-   worker rather than put in the URL. `reddit.js` applies the
-   `Discussion | Esports` flair first, then reads it back from the form's
-   preview, and only then fills in the body and clicks **submit**. Once reddit
-   lands on `/comments/…`, the job is marked posted. An automatically submitted
-   PMT then retains a pending final statistics check, whether or not its initial
-   statistics looked complete.
+   worker rather than put in the URL. `reddit.js` applies the configured flair
+   (default: `Discussion | Esports`) and checks the preview. It fills the form
+   and asks the worker for authorization before automatic submission. Once
+   Reddit confirms publication, an automatically submitted PMT gets a final
+   statistics check if enabled, even if the initial statistics looked complete.
 
    Old reddit is also served from **www.reddit.com**, and a tab opened on
    old.reddit.com can end up there, so `reddit.js` runs on both hosts. It decides
@@ -661,11 +700,11 @@ because group ids only last one browser session: an id remembered across a
 restart could point at one of your own groups. A tab you put in a group of your
 own is never moved.
 
-**It cannot post twice.** Submit is clicked only after the worker gives a
-go-ahead, and it gives one per job. That go-ahead is recorded before the click,
-so a reloaded submit page, a duplicated tab or a worker restart all find it
-already used. Only **Retry** in Options clears it, and Retry asks first if
-submit had already been clicked.
+**Duplicate submission protection.** The worker records a single-use grant
+per thread before the click and rechecks the relevant auto-submit preference.
+A reload, duplicate tab or worker restart cannot reuse that grant. If a click
+was recorded but publication is unconfirmed, check the subreddit before
+authorizing a retry: the original submission may have succeeded.
 
 **It stops and leaves the tab to you** rather than guess:
 
@@ -675,17 +714,17 @@ submit had already been clicked.
 | the flair would not apply, or did not stick | set it by hand and press submit |
 | reddit answered with an error (e.g. *you are doing that too much*) | wait it out and press submit |
 | no answer 90 s after submit | check the subreddit before retrying |
-| **Submit scheduled threads automatically** is off | review the page and press submit |
+| automatic submission is off for this thread type | review the form and submit manually |
 
 A thread you finish by hand from that tab still counts as posted. A job gives up
 if HLTV deletes the match, ten consecutive match checks fail, three builds
 fail or the monitoring time limit expires.
 
-**Options → Scheduled threads** lists every job, newest first, with its state,
+**Settings → Scheduled threads** lists every job, newest first, with its state,
 last check, the thread link once posted, anything the thread was missing, and a
 per-job log. Cancel, Retry and Remove are there as well, plus **Copy title** /
 **Copy body** for finishing a stuck thread by hand. Finished jobs are dropped
-after a week.
+after a week by default. Jobs that need attention are retained.
 
 There are two logs, and a bug report wants both:
 
@@ -707,8 +746,8 @@ one before it goes up.
 
 ## Panel, options, reddit
 
-Same as the old-format build: title, highlights and body are all editable,
-**Regenerate** re-renders without re-opening reddit, and the submit page opens as
-a text post with the title filled in and the `Discussion | Esports` flair applied.
+The title, highlights and body are editable. **Regenerate** rebuilds the draft.
+**General** controls the destination and flair; **Advanced** provides the
+flair selectors. The team editor accepts logo codes without Reddit markup.
 See `../old_format/extension/README.md` for the flair selectors and the
 generated `src/teams.js` flair table.

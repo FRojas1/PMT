@@ -44,18 +44,19 @@ function mean2(values) {
 function makeCtx(d, extra) {
   extra = extra || {};
   var ctx = {
+    sections: extra.sections || {},
     lp: extra.lp || [null, null],
     lpEventUrl: extra.lpEventUrl || '',
-    streams: extra.streams || [],
+    streams: extra.sections && extra.sections.streams === false ? [] : extra.streams || [],
     next: extra.next || null,
     setting: extra.setting || null,
     overtimes: extra.overtimes || {},
     highlights: extra.highlights || null,
     flagLink: function (code) { return flagLink(code); },
-    anchor: function (i) { return teamAnchor(d.teams[i].name, d.teams[i].flag, extra.logoOverrides); },
+    anchor: function (i) { return teamAnchor(d.teams[i].flairNames || d.teams[i].name, d.teams[i].flag, extra.logoOverrides); },
     teamTag: function (i) {
       return '[' + flagEmoji(d.teams[i].flag) + '](' +
-        teamAnchor(d.teams[i].name, d.teams[i].flag, extra.logoOverrides) + ')';
+        teamAnchor(d.teams[i].flairNames || d.teams[i].name, d.teams[i].flag, extra.logoOverrides) + ')';
     },
     // the header and team blocks use Liquipedia's full name; the tables use HLTV's short one
     lpName: function (i) { return (ctx.lp[i] && ctx.lp[i].name) || d.teams[i].name; }
@@ -149,8 +150,9 @@ function eventBlock(d, ctx) {
   if (d.event.url) bits.push('[HLTV](' + d.event.url + ')');
 
   var out = ['### Event Information', '', bits.join(' | ') + ' '];
+  if (ctx.sections.event === false) out = [];
   if (ctx.streams && ctx.streams.length) {
-    out.push('');
+    if (out.length) out.push('');
     out.push('**Streams** | ' + ctx.streams.map(function (s) {
       return '[' + s.label + '](' + s.url + ')';
     }).join(' | ') + '  ');
@@ -163,7 +165,7 @@ function teamBlock(d, ctx, i) {
   var bits = [ctx.teamTag(i) + ' **' + ctx.lpName(i) + '**'];
   if (lp && lp.url) bits.push('[Liquipedia](' + lp.url + ')');
   bits.push('[HLTV](' + (d.teams[i].urlPlain || d.teams[i].url) + ')');
-  if (lp) lp.links.forEach(function (l) { bits.push('[' + l.label + '](' + l.url + ')'); });
+  if (lp && ctx.sections.socials !== false) lp.links.forEach(function (l) { bits.push('[' + l.label + '](' + l.url + ')'); });
 
   var lines = [bits.join(' | ') + '  '];
   var people = function (list) {
@@ -382,49 +384,66 @@ function liveVetoBlock(d, ctx) {
 function buildBody(d, extra) {
   extra = extra || {};
   var ctx = makeCtx(d, extra);
+  var show = ctx.sections;
+  if (show.roles === false) d = Object.assign({}, d, { roles: null });
 
   var parts = [];
   parts.push(headerBlock(d, ctx) + '\n&nbsp;\n');
 
-  var adv = advanceLine(d, ctx);
+  var adv = show.next !== false && advanceLine(d, ctx);
   if (adv) parts.push(adv + '\n\n&nbsp;\n');
   parts.push('-----');
 
-  var vrs = vrsBlock(d, ctx);
+  var vrs = show.vrs !== false && vrsBlock(d, ctx);
   if (vrs) parts.push(vrs + '\n\n&nbsp;\n\n---\n');
 
-  parts.push(eventBlock(d, ctx) + '\n\n&nbsp;\n\n---  \n');
-  parts.push(teamInfoBlock(d, ctx) + '\n\n&nbsp;\n\n-----\n');
+  var eventInfo = eventBlock(d, ctx);
+  if (eventInfo) parts.push(eventInfo + '\n\n&nbsp;\n\n---  \n');
+  if (show.teams !== false) parts.push(teamInfoBlock(d, ctx) + '\n\n&nbsp;\n\n-----\n');
 
-  var lineup = lineupBlock(d, ctx);
+  var lineup = show.lineups !== false && lineupBlock(d, ctx);
   if (lineup) parts.push(lineup + '\n\n&nbsp;\n\n-----\n');
 
-  var veto = vetoBlock(d, ctx);
+  var veto = show.veto !== false && vetoBlock(d, ctx);
   if (veto) parts.push(veto + '\n\n&nbsp;\n\n\n---\n');
 
-  if (d.statsAll) {
+  if (show.stats !== false && d.statsAll) {
     parts.push('###Full Match Stats\n\n' + statsTable(d.statsAll, d, ctx) +
       '\n\n###[HLTV Match Page](' + d.matchUrl + ')\n\n\n&nbsp;\n\n---\n\n&nbsp;\n');
   }
 
-  var played = d.maps.filter(function (m) { return m.played && m.mapstatsId; });
+  var played = show.maps === false ? [] : d.maps.filter(function (m) { return m.played && m.mapstatsId; });
   played.forEach(function (m, i) {
     parts.push(mapBlock(m, i, d, ctx) + '\n\n\n&nbsp;\n\n---\n' +
       (i < played.length - 1 ? '\n&nbsp;\n' : ''));
   });
 
-  var hl = highlightsBlock(d, ctx);
+  var hl = show.highlights !== false && highlightsBlock(d, ctx);
   if (hl) parts.push(hl + '\n\n---\n');
 
-  parts.push(FOOTER);
+  if (show.footer !== false) parts.push(FOOTER);
+  else if (extra.sections) {
+    // Drop the spacer that normally separates the last visible block from the footer.
+    return parts.join('\n').replace(/(?:\s|&nbsp;|---)+$/, '') + '\n';
+  }
   return parts.join('\n') + '\n';
 }
 
 function buildLiveBody(d, extra) {
   extra = extra || {};
   var ctx = makeCtx(d, extra);
+  var show = ctx.sections;
+  if (show.roles === false) d = Object.assign({}, d, { roles: null });
 
   var parts = [];
+  if (!extra.matchOver && extra.liveStatus === false) {
+    d = Object.assign({}, d, { live: { unix: d.live && d.live.unix },
+      maps: d.maps.map(function (m) { return m.status === 'live' ? Object.assign({}, m, { status: 'upcoming' }) : m; }) });
+  }
+  if (!extra.matchOver && extra.liveMaps === false) {
+    d = Object.assign({}, d, { statsAll: null,
+      maps: d.maps.map(function (m) { return m.status === 'finished' ? Object.assign({}, m, { status: 'upcoming' }) : m; }) });
+  }
   if (extra.matchOver && extra.postMatchUrl) {
     var postUrl = new URL(extra.postMatchUrl);
     if (postUrl.protocol !== 'https:' || !/^(old|www)\.reddit\.com$/.test(postUrl.hostname) ||
@@ -441,27 +460,32 @@ function buildLiveBody(d, extra) {
   if (status) parts.push(status + '\n\n&nbsp;\n');
   parts.push('-----');
 
-  parts.push(eventBlock(d, ctx) + '\n\n&nbsp;\n\n---  \n');
-  parts.push(teamInfoBlock(d, ctx) + '\n\n&nbsp;\n\n-----\n');
+  var eventInfo = eventBlock(d, ctx);
+  if (eventInfo) parts.push(eventInfo + '\n\n&nbsp;\n\n---  \n');
+  if (show.teams !== false) parts.push(teamInfoBlock(d, ctx) + '\n\n&nbsp;\n\n-----\n');
 
-  var lineup = lineupBlock(d, ctx);
+  var lineup = show.lineups !== false && lineupBlock(d, ctx);
   if (lineup) parts.push(lineup + '\n\n&nbsp;\n\n-----\n');
 
-  parts.push(liveVetoBlock(d, ctx) + '\n\n&nbsp;\n\n\n---\n');
+  if (show.veto !== false) parts.push(liveVetoBlock(d, ctx) + '\n\n&nbsp;\n\n\n---\n');
 
-  if (d.statsAll) {
+  if (show.stats !== false && d.statsAll) {
     parts.push((extra.matchOver ? '###Match Stats\n\n' : '###Match Stats So Far\n\n') + statsTable(d.statsAll, d, ctx) +
       '\n\n###[HLTV Match Page](' + d.matchUrl + ')\n\n\n&nbsp;\n\n---\n\n&nbsp;\n');
   }
 
-  var finished = d.maps.filter(function (m) { return m.status === 'finished'; });
+  var finished = show.maps === false ? [] : d.maps.filter(function (m) { return m.status === 'finished'; });
   finished.forEach(function (m, n) {
     var i = d.maps.indexOf(m);
     parts.push(mapBlock(m, i < 0 ? n : i, d, ctx) + '\n\n\n&nbsp;\n\n---\n' +
       (n < finished.length - 1 ? '\n&nbsp;\n' : ''));
   });
 
-  parts.push(FOOTER);
+  if (show.footer !== false) parts.push(FOOTER);
+  else if (extra.sections) {
+    // Drop the spacer that normally separates the last visible block from the footer.
+    return parts.join('\n').replace(/(?:\s|&nbsp;|---)+$/, '') + '\n';
+  }
   return parts.join('\n') + '\n';
 }
 

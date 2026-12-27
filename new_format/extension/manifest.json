@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "HLTV Post-Match Thread Tool",
-  "description": "Creates HLTV live and post-match discussions with Liquipedia details. Schedule a PMT alone, or an LMT that updates and links to its automatic PMT.",
-  "version": "2.7.8",
+  "description": "Create, schedule and update HLTV live and post-match discussions with customizable team names, thread content and Reddit preferences.",
+  "version": "2.8.0",
   "permissions": [
     "storage",
     "clipboardWrite",
@@ -23,6 +23,8 @@
   "background": {
     "service_worker": "src/background.js",
     "scripts": [
+      "src/team-rules.js",
+      "src/settings.js",
       "src/background.js",
       "src/scheduler.js"
     ]
@@ -43,6 +45,8 @@
         "https://www.hltv.org/matches/*"
       ],
       "js": [
+        "src/team-rules.js",
+        "src/settings.js",
         "src/log.js",
         "src/teams.js",
         "src/censor.js",
@@ -64,6 +68,8 @@
         "https://www.reddit.com/r/*/comments/*"
       ],
       "js": [
+        "src/team-rules.js",
+        "src/settings.js",
         "src/reddit.js"
       ],
       "run_at": "document_idle"

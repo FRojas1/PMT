@@ -6,36 +6,29 @@
 
 var JOBS_KEY = 'pmt:jobs';
 var SCHEDULE_ALARM = 'pmt-schedule';
-var SCHEDULE_DEFAULTS = { subreddit: 'GlobalOffensive', flair: 'Discussion | Esports',
-                          checkMinutes: 1, autoSubmit: true };
-var STATS_GRACE_MS = 60000;
-var STATS_UPDATE_WINDOW_MS = 60 * 60000;
-var FINAL_STATS_DELAY_MS = 10 * 60000;
+var SCHEDULE_DEFAULTS = PMTSettings.defaults;
+var prefs = SCHEDULE_DEFAULTS;
+function policy(type) { return PMTSettings.action(prefs, type); }
+function canAutoSubmit(thread) {
+  return !!(thread.kind === 'live' ? prefs.autoSubmitLive : prefs.autoSubmitPost) &&
+    !(thread.gamblingLeft && thread.gamblingLeft.length);
+}
 var UPDATE_CHECK_MS = 60000;
 var EDIT_TIMEOUT_MS = 3 * 60000;
-var MAX_EDIT_ATTEMPTS = 3;
-var LIVE_MAX_MONITOR_MS = 18 * 3600000;
-var LIVE_POST_LEAD_MS = 30 * 60000;
-var PRE_START_CHECK_MS = 5 * 60000;
-var BUILD_TIMEOUT_MS = 5 * 60000;
 var WATCH_REQUEST_TIMEOUT_MS = 25000;
 var SUBMIT_TIMEOUT_MS = 10 * 60000;
 var UNSEEN_SUBMIT_MS = 2 * 60000;
 var GIVE_UP_MS = 12 * 3600000;
 var FAR_OFF_MS = 15 * 60000;
 var FAR_CHECK_MS = 30 * 60000;
-var MAX_BUILD_ATTEMPTS = 3;
 var MAX_SUBMIT_OPENS = 3;
-var KEEP_FINISHED_MS = 7 * 24 * 3600000;
 var HEARTBEAT_MS = 30 * 60000;
-var JOB_LOG_LIMIT = 100;
 var checking = {};
 var alarmOn = null;
 var jobsLock = Promise.resolve();
 var requestSequence = 0;
 // One match may load pages at a time. The persisted build/submit/edit states
 // keep its place after an asynchronous acknowledgement or a worker restart.
-var SCHEDULE_SPACING_MS = 3000;
 var schedulerTick = null;
 var schedulerTickAgain = false;
 var schedulerTimer = null;
@@ -45,10 +38,9 @@ var schedulerHadInFlight = false;
 function errorText(e) { return String((e && e.message) || e); }
 function copy(value) { return value == null ? value : JSON.parse(JSON.stringify(value)); }
 function requestId() { return Date.now().toString(36) + '-' + (++requestSequence).toString(36); }
-function scheduleSettings() {
-  return new Promise(function (resolve) {
-    chrome.storage.sync.get(SCHEDULE_DEFAULTS, function (v) { resolve(v || SCHEDULE_DEFAULTS); });
-  });
+async function scheduleSettings() {
+  prefs = await PMTSettings.read();
+  return prefs;
 }
 function checkInterval(settings) {
   var m = parseFloat(settings.checkMinutes);
@@ -69,9 +61,11 @@ function threads(job) {
 function editing(t) { return !!(t.update && t.update.status === 'editing'); }
 function finalNeeded(job) {
   var live = job.threads.live, post = job.threads.post;
-  return !job.cancelled && !job.liveUpdatesStopped && live && live.state === 'posted' &&
-    post && post.state === 'posted' && !!validRedditThread(job, post) &&
-    live.finalState !== 'done' && live.finalState !== 'stopped';
+  if (job.cancelled || job.liveUpdatesStopped || !live || live.state !== 'posted' ||
+      live.finalState === 'done' || live.finalState === 'stopped') return false;
+  // A standalone LMT can close with the result as soon as HLTV confirms it.
+  if (!post || job.linkPost === false) return !!job.overSince;
+  return post.state === 'posted' && !!validRedditThread(job, post);
 }
 function needsSource(job) {
   if (job.cancelled) return false;
@@ -104,7 +98,8 @@ function refreshJobState(job) {
   var all = threads(job);
   job.active = hasWork(job);
   var trouble = all.find(function (t) {
-    return t.state === 'attention' || t.state === 'failed' || t.finalState === 'stopped';
+    return t.state === 'attention' || t.state === 'failed' || t.finalState === 'stopped' ||
+      (t.update && t.update.status === 'stopped' && t.update.error && !(t.kind === 'live' && job.liveUpdatesStopped));
   });
   job.error = trouble && (trouble.error || (trouble.update && trouble.update.error));
   if (job.cancelled) job.state = 'cancelled';
@@ -171,7 +166,7 @@ function updateThread(id, change) {
 function jobNote(job, msg, data) {
   var entry = { at: Date.now(), msg: msg };
   if (data !== undefined) entry.data = data;
-  job.log = (job.log || []).concat([entry]).slice(-JOB_LOG_LIMIT);
+  job.log = (job.log || []).concat([entry]).slice(-prefs.jobLogs);
   job.updatedAt = entry.at;
   console.info('[PMT schedule ' + job.id + '] ' + msg, data === undefined ? '' : data);
 }
@@ -181,12 +176,12 @@ function threadNote(job, t, msg, data) {
 function needsPerson(job, t, reason) {
   t.state = 'attention'; t.error = reason;
   threadNote(job, t, 'needs a person: ' + reason);
-  notify(job, 'Scheduled thread needs you', reason);
+  notify(job, 'Scheduled thread needs you', reason, 'notifyAttention');
 }
 function failThread(job, t, reason) {
   t.state = 'failed'; t.error = reason;
   threadNote(job, t, 'gave up: ' + reason);
-  notify(job, 'Scheduled thread gave up', reason);
+  notify(job, 'Scheduled thread gave up', reason, 'notifyFailed');
 }
 function matchIdOf(url) {
   return (/^https:\/\/www\.hltv\.org\/matches\/(\d+)(?:[/?#]|$)/.exec(url || '') || [])[1] || '';
@@ -206,10 +201,17 @@ function newJob(matchId, matchUrl, label, settings) {
   job.threads.post = newThread(job, 'post');
   return job;
 }
+var previouslyActive = new Set();
 function syncAlarmAndBadge(jobs) {
   var list = jobList(jobs).filter(function (j) { return j.schemaVersion === 2; });
-  var active = list.filter(hasWork).length;
+  var running = list.filter(hasWork), active = running.length;
   var stuck = list.filter(function (j) { return j.state === 'attention'; }).length;
+  if (!active && !stuck && list.some(function (j) {
+    return previouslyActive.has(j.id) && j.state === 'posted';
+  })) {
+    notify({ id: 'queue' }, 'Schedule complete', 'No scheduled matches remain active.', 'notifyFinished');
+  }
+  previouslyActive = new Set(running.map(function (job) { return job.id; }));
   if (active && alarmOn !== true) {
     chrome.alarms.create(SCHEDULE_ALARM, { periodInMinutes: 0.5 }); alarmOn = true;
   } else if (!active && alarmOn !== false) {
@@ -313,11 +315,11 @@ function migrateJobs(jobs, settings) {
           job.threads.post.state = 'skipped'; live.finalState = 'done';
         }
       }
-      if (live.state === 'posted') job.monitorDeadline = live.update && live.update.deadline || Date.now() + LIVE_MAX_MONITOR_MS;
+      if (live.state === 'posted') job.monitorDeadline = live.update && live.update.deadline || Date.now() + (prefs.liveHours * 3600000);
     }
     job.cancelled = threads(job).every(function (t) { return t.state === 'cancelled'; });
     job.log.sort(function (a, b) { return a.at - b.at; });
-    job.log = job.log.slice(-JOB_LOG_LIMIT);
+    job.log = job.log.slice(-prefs.jobLogs);
     jobNote(job, 'combined existing schedules into one match workflow');
     refreshJobState(job);
     jobs[id] = job;
@@ -326,7 +328,7 @@ function migrateJobs(jobs, settings) {
   jobList(jobs).forEach(function (job) {
     var live = job.threads.live, start = job.lastSeen && job.lastSeen.unix;
     if (!job.cancelled && live && live.state === 'watching' && start && !live.nextAttemptAt && !job.errors) {
-      job.nextCheckAt = Math.min(job.nextCheckAt || 0, Math.max(Date.now(), start - LIVE_POST_LEAD_MS));
+      job.nextCheckAt = Math.min(job.nextCheckAt || 0, Math.max(Date.now(), start - (prefs.liveLead * 60000)));
     }
   });
   return redundant.filter(function (entry) {
@@ -412,6 +414,7 @@ function liveGroup() {
 // or two tabs opened together would each start a group of their own. Every
 // edit goes through tabEdit (background.js), which waits out a busy tab strip.
 function addToScheduledGroup(tabId) {
+  if (!prefs.groupTabs || !chrome.tabGroups || !chrome.tabs.group) return Promise.resolve();
   var run = groupLock.then(function () {
     return liveGroup().then(function (g) {
       var opts = g ? { groupId: g.id, tabIds: [tabId] } : { tabIds: [tabId] };
@@ -454,6 +457,7 @@ function ungroupTab(tabId) {
 
 // Back into the group once idle - unless it is gone, or in a group already.
 function regroupTab(tabId) {
+  if (!prefs.groupTabs) return ungroupTab(tabId);
   return getTab(tabId).then(function (t) {
     if (!t || (t.groupId != null && t.groupId !== -1)) return;
     return addToScheduledGroup(tabId);
@@ -488,7 +492,7 @@ function openScheduledTab(url, opts) {
   opts = opts || {};
   return liveGroup().then(function (g) {
     var props = { url: url, active: false };
-    if (g) props.windowId = g.windowId;
+    if (g && prefs.groupTabs) props.windowId = g.windowId;
     var create = function () { return tabEditP(function (cb) { chrome.tabs.create(props, cb); }); };
     return create().catch(function (e) {
       if (props.windowId == null) throw e;
@@ -734,22 +738,49 @@ function phaseOf(s) {
 // A veto, the map names and the LIVE flag can arrive in any order. Ignore
 // countdown ticks and in-progress round scores, which need no Reddit edit.
 function liveSignature(s) {
-  return JSON.stringify([s.live ? 'live' : s.unix || 0,
-    s.vetoLines || [], s.mapNames || [], s.finishedMapSignature || '']);
+  return JSON.stringify([prefs.liveStatus ? (s.live ? 'live' : s.unix || 0) : 0,
+    prefs.live_veto ? s.vetoLines || [] : [],
+    prefs.live_veto || prefs.liveStatus || prefs.liveMaps ? s.mapNames || [] : [],
+    prefs.liveMaps ? s.finishedMapSignature || '' : prefs.liveStatus ? s.finishedMaps || 0 : '']);
 }
 
 function nextLiveCheckAt(s, live, startedAt, now, interval) {
-  // The initial post can already include a veto. Use the same HLTV visit for
-  // the start, veto and map checks, even when the veto arrives after LIVE.
-  if (!s.live && !live.waitingForVeto && s.unix - now > PRE_START_CHECK_MS) {
-    return Math.min(now + FAR_CHECK_MS, s.unix - PRE_START_CHECK_MS);
+  var lead = prefs.live_veto ? prefs.vetoLead * 60000 : 0;
+  if (!s.live && !live.waitingForVeto && s.unix - now > lead) {
+    return Math.min(now + FAR_CHECK_MS, s.unix - lead);
   }
-  live.waitingForVeto = !s.vetoLines.length;
-  var delay = live.waitingForVeto ? UPDATE_CHECK_MS : Math.min(interval, UPDATE_CHECK_MS);
+  live.waitingForVeto = prefs.live_veto && !(s.vetoLines || []).length;
+  var delay = live.waitingForVeto ? prefs.vetoMinutes * 60000 : Math.min(interval, UPDATE_CHECK_MS);
   var next = Math.max(now, startedAt + delay);
   return !s.live && s.unix > now ? Math.min(next, s.unix) : next;
 }
 
+function statsAvailable(s) {
+  if (!prefs.post_stats && !prefs.post_maps) return true;
+  if (s.statsTables == null) return !!s.statsReady;
+  return (!prefs.post_stats || s.statsTables >= 2) && (!prefs.post_maps || !(s.mapsMissingStats || []).length);
+}
+
+// Park only an inactive match watcher. A job keeps its next check time and
+// recreates a fresh watcher on demand. Builds and Reddit operations retain theirs.
+function canPark(job) {
+  return prefs.lowMemory && job.watchTabId != null && !job.cancelled && !job.build &&
+    !finalNeeded(job) && !threads(job).some(function (t) { return editing(t) || t.state === 'submitting'; }) &&
+    needsSource(job) && sourceCheckAt(job) - Date.now() >= 5 * 60000;
+}
+async function parkWatcher(job) {
+  if (!canPark(job)) return;
+  var tab = await getTab(job.watchTabId);
+  if (!tab || tab.active || tab.pinned || matchIdOf(tab.url) !== job.matchId) return;
+  var release = false;
+  await updateJob(job.id, function (current) {
+    if (current.watchTabId !== tab.id || !canPark(current)) return;
+    current.watchTabId = null;
+    release = true;
+    jobNote(current, 'low memory mode released the inactive watcher');
+  });
+  if (release) return closeWatchTab(job);
+}
 
 /* -------------------------------------------------------- shared watcher */
 
@@ -757,12 +788,19 @@ function releaseWatchTab(id) {
   var previous, finished;
   return updateJob(id, function (job) {
     if (needsSource(job) || threads(job).some(editing)) return;
-    previous = { watchTabId: job.watchTabId, matchId: job.matchId };
-    job.watchTabId = null;
-    var post = job.threads.post;
-    if (!hasWork(job) && !job.cancelled && post && post.verifiedAt) finished = job;
-  }).then(function () {
-    return previous && closeWatchTab(previous);
+    if (job.watchTabId != null && (prefs.closeTabs || job.cancelled || !hasWork(job))) {
+      if (prefs.closeTabs || job.cancelled) previous = { watchTabId: job.watchTabId, matchId: job.matchId };
+      job.watchTabId = null;
+    }
+    if (!hasWork(job) && !job.cancelled && !job.tabsClosed &&
+        threads(job).every(function (t) {
+          return t.state === 'skipped' || (t.state === 'posted' && (!t.update || t.update.status === 'done'));
+        })) {
+      job.tabsClosed = true;
+      if (prefs.closeTabs) finished = job;
+    }
+  }).then(function (job) {
+    return previous ? closeWatchTab(previous) : job && parkWatcher(job);
   }).then(function () {
     if (finished) return closeFinishedRedditTabs(finished);
   });
@@ -786,8 +824,12 @@ function closeFinishedRedditTabs(job) {
     });
   }, Promise.resolve());
 }
-// A missing-statistics repair before ten minutes must still be followed by
-// the final refresh. Keep the original posting-based due time and deadline.
+// A long recovery interval must never push a pending final check past its due time.
+function nextStatsCheck(t, now) {
+  var next = now + prefs.statsInterval * 60000;
+  return t.verifyAt > now ? Math.min(t.verifyAt, next) : next;
+}
+// Early repairs still get a final refresh at the original posting-based due time.
 function completeUpdate(job, t) {
   var u = t.update, now = Date.now();
   u.status = u.purpose === 'maps' && !job.overSince ? 'waiting' : 'done';
@@ -811,6 +853,7 @@ function stopUpdate(job, t, reason, permanent) {
   t.update.permanent = !!permanent;
   if (t.update.purpose === 'final' || (t.kind === 'live' && permanent)) t.finalState = 'stopped';
   threadNote(job, t, 'update stopped: ' + reason);
+  notify(job, 'Scheduled update stopped', reason, 'notifyAttention');
 }
 function expireWork(job) {
   var now = Date.now();
@@ -842,10 +885,12 @@ function sourceFailed(id, reason, stale) {
     if (job.errors >= 2) job.replaceWatchTab = true;
     jobNote(job, stale ? 'the watch tab did not load the match' : 'match check failed',
       { error: reason, inARow: job.errors });
-    if (job.errors >= 10) {
+    var pause = policy('onWatch') === 'pause';
+    if (pause || job.errors >= prefs.watchFailures) {
+      var failure = 'HLTV read failed (' + job.errors + ' consecutive). ' + reason;
       threads(job).forEach(function (t) {
-        if (t.state === 'watching') failThread(job, t, 'HLTV could not be read ten times running');
-        if (t.update && t.update.status === 'waiting') stopUpdate(job, t, 'HLTV could not be read ten times running');
+        if (t.state === 'watching') (pause ? needsPerson : failThread)(job, t, failure);
+        if (t.update && t.update.status === 'waiting') stopUpdate(job, t, failure, true);
       });
     }
   });
@@ -873,6 +918,10 @@ function checkMatch(job, settings) {
           j.label = s.teams.join(' vs ') + (s.event ? ' / ' + s.event : '');
         }
         var lastNote = j.log.length ? j.log[j.log.length - 1].at : 0;
+        if (s.live && !s.over && !j.startNotified) {
+          j.startNotified = true;
+          notify(j, 'Match is live', j.label, 'notifyStart');
+        }
         if (previous.phase !== j.lastSeen.phase || now - lastNote >= HEARTBEAT_MS) {
           jobNote(j, j.lastSeen.phase, { countdown: s.countdown, score: s.score.join(':') });
         }
@@ -895,7 +944,7 @@ function checkMatch(job, settings) {
           }
         }
         if (s.over) {
-          if (!j.overSince) { j.overSince = now; jobNote(j, 'match finished; preparing the post-match thread'); }
+          if (!j.overSince) { j.overSince = now; jobNote(j, post ? 'match finished; preparing the post-match thread' : 'match finished'); }
           if (live && (live.state === 'watching' || (live.state === 'attention' && !live.submitClickedAt))) {
             live.state = 'skipped';
             abandonSubmit = live.submitTabId; live.submitTabId = null;
@@ -906,23 +955,35 @@ function checkMatch(job, settings) {
           }
           // Publishing the PMT never depends on a successful LMT edit.
           if (post && post.state === 'watching' && now >= (post.nextAttemptAt || 0)) {
-            if (!s.statsReady && now - j.overSince < STATS_GRACE_MS) {
-              j.nextCheckAt = now + Math.min(interval, STATS_GRACE_MS);
-              threadNote(j, post, 'waiting briefly for statistics', { missing: s.mapsMissingStats });
+            var available = statsAvailable(s), elapsed = now - j.overSince;
+            var strategy = policy('onStats');
+            var limit = (strategy === 'wait' ? prefs.statsWindow : prefs.statsGrace) * 60000;
+            if (!available && elapsed < limit) {
+              j.nextCheckAt = now + Math.min(interval, limit - elapsed);
+              threadNote(j, post, 'waiting for statistics', { missing: s.mapsMissingStats });
+            } else if (!available && strategy !== 'post') {
+              needsPerson(j, post, 'Statistics are incomplete. Retry when ready or change the missing statistics policy.');
             } else {
-              post.needsStats = !s.statsReady;
+              post.needsStats = !available;
               intent = { kind: 'post', purpose: 'initial' };
             }
           }
           if (!intent && post && post.state === 'posted' && post.update &&
-              post.update.status === 'waiting' && now >= (post.update.nextAt || 0) && s.statsReady) {
-            intent = { kind: 'post', purpose: post.update.purpose === 'verify' ||
-              (post.verifyAt && now >= post.verifyAt) ? 'verify' : 'stats' };
+              post.update.status === 'waiting' && now >= (post.update.nextAt || 0)) {
+            if (statsAvailable(s)) {
+              intent = { kind: 'post', purpose: post.update.purpose === 'verify' ||
+                (post.verifyAt && now >= post.verifyAt) ? 'verify' : 'stats' };
+            } else if (!prefs.repairStats) {
+              post.update.status = 'done';
+              threadNote(j, post, 'statistics still incomplete at verification, leaving Reddit unchanged');
+            } else {
+              post.update.nextAt = j.nextCheckAt = nextStatsCheck(post, now);
+            }
           }
           return;
         }
         var start = j.lastSeen.unix;
-        var postAt = start - LIVE_POST_LEAD_MS;
+        var postAt = start - (prefs.liveLead * 60000);
         var posting = live && live.state === 'watching' && now >= (live.nextAttemptAt || 0) &&
           (s.live || (start > 0 && now >= postAt));
         var monitoring = live && live.state === 'posted' && !j.liveUpdatesStopped && live.update &&
@@ -932,8 +993,8 @@ function checkMatch(job, settings) {
         } else if (!s.live && live && live.state === 'watching' && postAt > now) {
           j.nextCheckAt = Math.min(now + FAR_CHECK_MS, postAt);
         } else if (!s.live && start - now > FAR_OFF_MS) {
-          // PMT-only schedules keep their original wake-up, including T-30 to T-15.
-          j.nextCheckAt = Math.min(now + FAR_CHECK_MS, start - PRE_START_CHECK_MS);
+          // Standalone PMTs do not use the LMT veto lead.
+          j.nextCheckAt = Math.min(now + FAR_CHECK_MS, start - 5 * 60000);
         }
         if (posting) {
           intent = { kind: 'live', purpose: 'initial' };
@@ -974,8 +1035,9 @@ function startBuild(id, kind, purpose, pageReady) {
       t.state = 'generating'; t.buildAttempts = (t.buildAttempts || 0) + 1;
     } else {
       var previous = t.update || {};
-      t.update = { purpose: purpose, status: 'building', buildErrors: previous.purpose === purpose ? previous.buildErrors || 0 : 0,
-        deadline: purpose === 'final' ? Date.now() + STATS_UPDATE_WINDOW_MS : previous.deadline };
+      t.update = { purpose: purpose, status: 'building', tabId: previous.tabId, owned: previous.owned,
+        buildErrors: previous.purpose === purpose ? previous.buildErrors || 0 : 0,
+        deadline: purpose === 'final' ? Date.now() + (prefs.statsWindow * 60000) : previous.deadline };
       if (purpose === 'final') t.finalState = 'pending';
     }
     threadNote(job, t, 'generating ' + purpose + ' content');
@@ -995,7 +1057,11 @@ function startBuild(id, kind, purpose, pageReady) {
             jobId: build.threadId, requestId: build.requestId, kind: kind,
             liveInfo: kind === 'live' && current.lastSeen ?
               { vetoLines: current.lastSeen.vetoLines, mapNames: current.lastSeen.mapNames } : null,
-            matchOver: purpose === 'final', postMatchUrl: purpose === 'final' ? current.threads.post.threadUrl : '' }, 15);
+            retry: !!current.threads[kind].userRetried || (purpose === 'initial' ?
+              current.threads[kind].buildAttempts > 1 : current.threads[kind].update.buildErrors > 0),
+            matchOver: purpose === 'final',
+            postMatchUrl: purpose === 'final' && current.linkPost !== false && current.threads.post ?
+              current.threads.post.threadUrl : '' }, 15);
         }).then(function (r) {
           if (!r || !r.accepted) throw new Error((r && r.error) || 'the match tab did not accept the build');
         });
@@ -1015,7 +1081,8 @@ function buildProgress(msg, sender) {
     build.timedOut = msg.timedOut;
   });
 }
-function buildFailed(id, token, error) {
+function buildFailed(id, token, error, action) {
+  var pause = (action || policy('onBuild')) === 'pause';
   var abandoned = null;
   return updateJob(id, function (job) {
     var build = job.build;
@@ -1028,11 +1095,12 @@ function buildFailed(id, token, error) {
     job.watchTabId = null;
     job.build = null; job.replaceWatchTab = true; job.nextCheckAt = Date.now() + UPDATE_CHECK_MS;
     if (build.purpose === 'initial') {
-      if (t.buildAttempts >= MAX_BUILD_ATTEMPTS) failThread(job, t, error);
+      if (pause) needsPerson(job, t, error);
+      else if (t.buildAttempts >= prefs.buildAttempts) failThread(job, t, error);
       else { t.state = 'watching'; t.nextAttemptAt = job.nextCheckAt; threadNote(job, t, 'build failed; retrying', { error: error }); }
     } else {
       t.update.buildErrors = (t.update.buildErrors || 0) + 1;
-      if (t.update.buildErrors >= MAX_BUILD_ATTEMPTS) stopUpdate(job, t, 'generation failed: ' + error);
+      if (pause || t.update.buildErrors >= prefs.buildAttempts) stopUpdate(job, t, 'generation failed: ' + error, pause);
       else {
         t.update.status = 'waiting'; t.update.nextAt = job.nextCheckAt;
         threadNote(job, t, 'update generation failed; retrying', { error: error });
@@ -1056,6 +1124,15 @@ function threadBuilt(msg, sender) {
     if (!msg.ok || !msg.body || (build.purpose === 'initial' && !msg.title)) {
       result.error = msg.error || 'the build produced no thread'; return;
     }
+    // Select the strongest action without depending on which request finished first.
+    var issues = (msg.issues || []).filter(function (x) { return policy(x.type) !== 'continue'; });
+    if (issues.length) {
+      result.action = issues.some(function (x) { return policy(x.type) === 'pause'; }) ? 'pause' : 'retry';
+      result.error = issues.map(function (x) { return x.message; }).join(' / ');
+      if (build.purpose === 'initial') { t.title = msg.title; t.body = msg.body; t.notes = msg.notes; }
+      return;
+    }
+    t.userRetried = false;
     if (build.purpose !== 'initial' && msg.gamblingLeft && msg.gamblingLeft.length) {
       job.build = null; stopUpdate(job, t, 'generated body contains a blocked term', true); return;
     }
@@ -1069,6 +1146,7 @@ function threadBuilt(msg, sender) {
     } else if (msg.body === t.body && build.purpose !== 'verify') {
       t.publishedSignature = build.signature;
       completeUpdate(job, t);
+      result.unchanged = true;
       threadNote(job, t, 'generated body is already current');
     } else {
       // Verification always reads Reddit's current Markdown, even when the
@@ -1080,7 +1158,8 @@ function threadBuilt(msg, sender) {
     }
   }).then(function () {
     if (!result) return;
-    if (result.error) return buildFailed(result.jobId, result.token, result.error);
+    if (result.error) return buildFailed(result.jobId, result.token, result.error, result.action);
+    if (result.unchanged) return releaseWatchTab(result.jobId);
   }).then(function () { return tick(); });
 }
 
@@ -1113,7 +1192,7 @@ function openSubmitTab(threadId) {
         if (t.state !== 'submitting' || t.submitOpening !== token) return;
         t.submitOpening = null;
         t.submitOpenFailures = (t.submitOpenFailures || 0) + 1;
-        if (t.submitOpenFailures >= MAX_SUBMIT_OPENS) needsPerson(job, t, 'could not open Reddit: ' + errorText(e));
+        if (prefs.errorMode === 'manual' || t.submitOpenFailures >= MAX_SUBMIT_OPENS) needsPerson(job, t, 'could not open Reddit: ' + errorText(e));
         else {
           t.submitTabId = null; t.reopenSubmitAt = Date.now() + UPDATE_CHECK_MS;
           threadNote(job, t, 'could not open Reddit; will retry', { error: errorText(e) });
@@ -1137,15 +1216,19 @@ function jobForSubmit(msg, sender) {
       var held = t.gamblingLeft && t.gamblingLeft.length ?
         'it still names a gambling brand (' + t.gamblingLeft.join(', ') + ') - edit it out before submitting' : '';
       return { ok: true, id: t.id, title: t.title, body: t.body, flair: job.flair, subreddit: job.subreddit,
-        autoSubmit: settings.autoSubmit !== false && !held, holdReason: held, clicked: !!t.submitClickedAt };
+        autoSubmit: canAutoSubmit(t), inboxReplies: settings.inboxReplies,
+        allowNoFlair: policy('onFlair') === 'continue', holdReason: held, clicked: !!t.submitClickedAt };
     });
   });
 }
-function submitGoAhead(msg, sender) {
+async function submitGoAhead(msg, sender) {
+  // A review switch can change while Reddit is loading its flair picker.
+  await scheduleSettings();
   var go = false;
   return updateThread(msg.jobId, function (t, job) {
     if (job.cancelled || t.state !== 'submitting' || t.submitClickedAt ||
         !sender.tab || sender.tab.id !== t.submitTabId) return;
+    if (!canAutoSubmit(t)) { needsPerson(job, t, 'Automatic submission is disabled or this post is held for review.'); return; }
     t.submitClickedAt = Date.now(); threadNote(job, t, 'clicking submit'); go = true;
   }).then(function () { return { go: go }; });
 }
@@ -1176,18 +1259,21 @@ function submitLanded(msg, sender) {
     threadNote(job, t, 'posted', { url: msg.url });
     if (!job.cancelled && t.kind === 'live' && !job.liveUpdatesStopped) {
       t.publishedSignature = t.initialSignature || '';
-      job.monitorDeadline = Date.now() + LIVE_MAX_MONITOR_MS;
+      job.monitorDeadline = Date.now() + (prefs.liveHours * 3600000);
       t.update = { purpose: 'maps', status: job.overSince ? 'done' : 'waiting',
         nextAt: job.nextCheckAt, deadline: job.monitorDeadline };
     } else if (!job.cancelled && t.kind === 'post' && t.submitClickedAt) {
-      t.verifyAt = t.postedAt + FINAL_STATS_DELAY_MS;
-      t.update = { purpose: t.needsStats ? 'stats' : 'verify', status: 'waiting',
-        nextAt: t.needsStats ? t.postedAt + UPDATE_CHECK_MS : t.verifyAt,
-        deadline: t.postedAt + STATS_UPDATE_WINDOW_MS };
-      job.nextCheckAt = t.update.nextAt;
-      threadNote(job, t, 'final statistics check scheduled', { at: t.verifyAt });
+      var repair = t.needsStats && prefs.repairStats;
+      t.verifyAt = prefs.verifyStats ? t.postedAt + prefs.verifyDelay * 60000 : null;
+      if (repair || t.verifyAt) {
+        t.update = { purpose: repair ? 'stats' : 'verify', status: 'waiting',
+          nextAt: repair ? nextStatsCheck(t, t.postedAt) : t.verifyAt,
+          deadline: t.postedAt + prefs.statsWindow * 60000 };
+        job.nextCheckAt = t.update.nextAt;
+        if (t.verifyAt) threadNote(job, t, 'final statistics check scheduled', { at: t.verifyAt });
+      }
     }
-    notify(job, t.kind === 'live' ? 'Live discussion posted' : 'Post-match thread posted', t.title || job.label);
+    notify(job, t.kind === 'live' ? 'Live discussion posted' : 'Post-match thread posted', t.title || job.label, 'notifyPosted');
     return found;
   }).then(function (found) {
     if (!found) return;
@@ -1204,7 +1290,7 @@ function startEdit(threadId) {
     if (job.cancelled || !editing(t) || !u.nextAt || u.nextAt > Date.now() ||
         (t.kind === 'live' && job.liveUpdatesStopped)) return;
     if (!validRedditThread(job, t)) { stopUpdate(job, t, 'invalid Reddit thread address', true); return; }
-    if ((u.attempts || 0) >= MAX_EDIT_ATTEMPTS) { stopUpdate(job, t, 'edit retry limit reached'); return; }
+    if ((u.attempts || 0) >= prefs.editAttempts) { stopUpdate(job, t, 'edit retry limit reached'); return; }
     previous = { tabId: u.tabId, owned: u.owned };
     u.attempts = (u.attempts || 0) + 1; u.nextAt = null; u.startedAt = Date.now();
     u.editToken = requestId(); u.legacy = false; u.tabId = null; u.owned = false;
@@ -1252,13 +1338,13 @@ function jobForEdit(msg, sender) {
         !u.body || !target || !page || target.fullname !== page.fullname ||
         (t.kind === 'live' && job.liveUpdatesStopped)) return { ok: false, none: true };
     return { ok: true, jobId: t.id, editToken: u.editToken, thingId: target.fullname,
-      subreddit: job.subreddit, originalBody: t.body, newBody: u.body };
+      subreddit: job.subreddit, originalBody: t.body, newBody: u.body, protectEdits: prefs.protectEdits };
   });
 }
 function cleanupEdit(found) {
   if (!found || !found.thread.update) return Promise.resolve();
   var t = found.thread, u = t.update;
-  if (t.kind === 'live' || !u.owned) return regroupTab(u.tabId);
+  if (!prefs.closeTabs || t.kind === 'live' || !u.owned) return regroupTab(u.tabId);
   return getTab(u.tabId).then(function (tab) {
     var target = validRedditThread(found.job, t);
     var page = tab && validRedditThread(found.job, { threadUrl: tab.url });
@@ -1271,8 +1357,9 @@ function editFailed(id, token, reason, permanent) {
   return updateThread(id, function (t, job) {
     var u = t.update;
     if (!editing(t) || (u.legacy ? !!token : u.editToken !== token)) return;
-    if (permanent || (u.attempts || 0) >= MAX_EDIT_ATTEMPTS || Date.now() >= u.deadline) {
-      stopUpdate(job, t, reason, permanent);
+    var paused = policy('onEdit') === 'pause';
+    if (paused || permanent || (u.attempts || 0) >= prefs.editAttempts || Date.now() >= u.deadline) {
+      stopUpdate(job, t, reason, permanent || paused);
     } else {
       u.nextAt = Date.now() + UPDATE_CHECK_MS;
       threadNote(job, t, 'Reddit edit failed; will retry', { error: reason });
@@ -1298,8 +1385,8 @@ function editResult(msg, sender) {
     completeUpdate(job, t);
     threadNote(job, t, purpose === 'verify' ? 'final statistics check complete; ' +
       (msg.unchanged ? 'Reddit body already current' : 'Reddit thread updated') :
-      purpose === 'final' ? 'finalized with the post-match discussion link' : 'Reddit thread updated');
-    if (!msg.unchanged) notify(job, purpose === 'final' ? 'Live discussion finalized' : 'Match thread updated', t.title || job.label);
+      purpose === 'final' ? 'finalized the live discussion' : 'Reddit thread updated');
+    if (!msg.unchanged) notify(job, purpose === 'final' ? 'Live discussion finalized' : 'Match thread updated', t.title || job.label, 'notifyEdited');
   }).then(function (found) {
     if (!accepted || !found) return;
     if (!msg.ok) return editFailed(msg.jobId, msg.editToken, msg.error || 'Reddit edit failed', !!msg.permanent);
@@ -1389,7 +1476,7 @@ function tickJob(id, settings, monitorOnly) {
   }).then(function () { return getJob(id); }).then(function (job) {
     if (!job || job.cancelled) return;
     if (job.build) {
-      if (Date.now() - job.build.startedAt > BUILD_TIMEOUT_MS) {
+      if (Date.now() - job.build.startedAt > (prefs.buildMinutes * 60000)) {
         return buildFailed(id, job.build.requestId, 'the match tab did not finish generating');
       }
       return thawIfFrozen(job, job.watchTabId);
@@ -1422,11 +1509,11 @@ function runSchedulerTick() {
         var hadBuild = !!job.build;
         expireWork(job);
         if (job.watchTabId != null && ((hadBuild && !job.build) ||
-            (!needsSource(job) && !threads(job).some(editing)))) {
+            (prefs.closeTabs && !needsSource(job) && !threads(job).some(editing)))) {
           abandoned.push({ watchTabId: job.watchTabId, matchId: job.matchId });
           job.watchTabId = null;
         }
-        if (!hasWork(job) && job.state !== 'attention' && Date.now() - job.updatedAt > KEEP_FINISHED_MS) delete jobs[job.id];
+        if (!hasWork(job) && job.state !== 'attention' && Date.now() - job.updatedAt > (prefs.historyDays * 86400000)) delete jobs[job.id];
       });
       return jobs;
     }).then(function (jobs) {
@@ -1442,7 +1529,7 @@ function runSchedulerTick() {
         }, Promise.resolve());
       }
       if (schedulerHadInFlight) {
-        schedulerNextWorkAt = Date.now() + SCHEDULE_SPACING_MS;
+        schedulerNextWorkAt = Date.now() + (prefs.spacing * 1000);
         schedulerHadInFlight = false;
       }
       if (Date.now() < schedulerNextWorkAt) return;
@@ -1452,7 +1539,7 @@ function runSchedulerTick() {
       });
       if (!due.length) return;
       return tickJob(due[0].id, settings, false).then(function () {
-        schedulerNextWorkAt = Date.now() + SCHEDULE_SPACING_MS;
+        schedulerNextWorkAt = Date.now() + (prefs.spacing * 1000);
       });
     });
   });
@@ -1488,8 +1575,8 @@ function tick() {
 
 /* --------------------------------------------------------- user controls */
 
-function notify(job, title, message) {
-  if (!chrome.notifications) return;
+function notify(job, title, message, preference) {
+  if (!chrome.notifications || !prefs[preference]) return;
   chrome.notifications.create('pmt|' + job.id + '|' + Date.now(), {
     type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon128.png'),
     title: title, message: message || '', priority: 1
@@ -1510,16 +1597,26 @@ function addJob(url, label, kind) {
           return { ok: false, error: 'a previous submission is unconfirmed; check Reddit and use Retry in Options' };
         }
         job.cancelled = false;
+        // Recreate only the requested thread types. Never revive an old
+        // cancelled PMT when the user has chosen a standalone LMT.
         threads(job).forEach(function (t) {
-          if (t.state === 'cancelled' && !t.threadUrl) job.threads[t.kind] = newThread(job, t.kind);
+          if (t.state === 'cancelled' && !t.threadUrl) delete job.threads[t.kind];
         });
+        if (kind === 'live' && settings.pairPost && !job.threads.post) job.threads.post = newThread(job, 'post');
+        if (!job.threads.live) job.mode = 'post';
       }
+      if (!existed && kind === 'live' && !settings.pairPost) delete job.threads.post;
       if (kind === 'live' && !job.threads.live) {
+        job.linkPost = settings.linkPost;
         job.mode = 'live'; job.threads.live = newThread(job, 'live');
-        jobNote(job, existed ? 'upgraded to live discussion plus post-match thread' : 'scheduled live discussion plus post-match thread');
+        jobNote(job, job.threads.post ? 'scheduled live discussion plus post-match thread' : 'scheduled standalone live discussion');
       } else if (!existed) jobNote(job, 'scheduled post-match thread');
       // An archived live-only schedule may have a deliberately skipped PMT.
-      if (kind === 'post' && job.threads.post.state === 'skipped') job.threads.post = newThread(job, 'post');
+      if (kind === 'post' && (!job.threads.post || job.threads.post.state === 'skipped')) {
+        job.threads.post = newThread(job, 'post');
+        jobNote(job, 'added a post-match thread to this schedule');
+      }
+      job.tabsClosed = false;
       job.nextCheckAt = Date.now();
       return { ok: true, job: job, existed: existed };
     });
@@ -1549,7 +1646,7 @@ function stopLiveUpdates(id) {
       abandoned = { watchTabId: job.watchTabId, matchId: job.matchId };
       job.watchTabId = null; job.build = null; job.replaceWatchTab = true;
     }
-    jobNote(job, 'stopped LMT editing; the scheduled PMT remains active');
+    jobNote(job, job.threads.post ? 'stopped LMT editing, keeping the PMT schedule' : 'stopped LMT editing');
   }).then(function () { if (abandoned) return closeWatchTab(abandoned); })
     .then(function () { return releaseWatchTab(id); })
     .then(function () { tick(); return { ok: true }; });
@@ -1563,10 +1660,10 @@ function retryJob(id, kind, allowResubmit) {
     job.cancelled = false;
     // Reset only this thread. The other thread's consumed permission survives.
     var replacement = newThread(job, t.kind);
-    replacement.id = t.id;
+    replacement.id = t.id; replacement.userRetried = true; job.tabsClosed = false;
     job.threads[t.kind] = replacement;
     job.nextCheckAt = Date.now(); job.errors = 0; job.replaceWatchTab = true;
-    job.monitorDeadline = Date.now() + (job.mode === 'live' ? LIVE_MAX_MONITOR_MS : GIVE_UP_MS);
+    job.monitorDeadline = Date.now() + (job.mode === 'live' ? (prefs.liveHours * 3600000) : GIVE_UP_MS);
     threadNote(job, replacement, 'retry requested by user');
     return { ok: true };
   }).then(function (result) { if (result.ok) tick(); return result; });
@@ -1579,11 +1676,12 @@ function retryUpdate(id, kind) {
     // An early retry repairs missing statistics without consuming the final check.
     var purpose = kind === 'post' ?
       t.verifyAt && (!t.needsStats || now >= t.verifyAt) ? 'verify' : 'stats' :
-      job.threads.post.state === 'posted' ? 'final' : 'maps';
+      job.overSince && (!job.threads.post || job.linkPost === false || job.threads.post.state === 'posted') ? 'final' : 'maps';
+    t.userRetried = true; job.errors = 0; job.tabsClosed = false;
     if (kind === 'live') { job.liveUpdatesStopped = false; t.finalState = null; }
     t.update = { purpose: purpose, status: 'waiting',
       nextAt: purpose === 'verify' ? Math.max(now, t.verifyAt) : now,
-      deadline: now + (purpose === 'maps' ? LIVE_MAX_MONITOR_MS : STATS_UPDATE_WINDOW_MS) };
+      deadline: now + (purpose === 'maps' ? (prefs.liveHours * 3600000) : (prefs.statsWindow * 60000)) };
     job.nextCheckAt = t.update.nextAt;
     threadNote(job, t, 'retrying ' + purpose + ' updates');
   }).then(function () { tick(); return { ok: true }; });
@@ -1594,11 +1692,14 @@ function removeJob(id) {
     delete jobs[id]; return { ok: true };
   });
 }
+function openJobList() {
+  return tabEditP(function (cb) { chrome.tabs.create({ url: chrome.runtime.getURL('src/options.html#jobs'), active: true }, cb); });
+}
 function focusJob(id, kind) {
   return getJob(id).then(function (job) {
-    if (!job) return chrome.runtime.openOptionsPage();
+    if (!job) return openJobList();
     var t = job.threads[kind] || job.threads.post || job.threads.live;
-    if (t && t.state === 'failed') return chrome.runtime.openOptionsPage();
+    if (t && (t.state === 'failed' || (t.state === 'attention' && !t.submitTabId))) return openJobList();
     var tabId = t && (t.submitTabId || (t.update && t.update.tabId)) || job.watchTabId;
     return getTab(tabId).then(function (tab) {
       if (t && t.threadUrl && (!tab || !validRedditThread(job, { threadUrl: tab.url }) ||
@@ -1691,8 +1792,11 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
           if (t.update && t.update.tabId === tabId) {
             t.update.tabId = null;
             if (!job.cancelled && editing(t) && !t.update.nextAt) {
-              t.update.nextAt = Date.now() + UPDATE_CHECK_MS;
-              threadNote(job, t, 'Reddit edit tab closed; will retry');
+              if (policy('onEdit') === 'pause') stopUpdate(job, t, 'Reddit edit tab closed', true);
+              else {
+                t.update.nextAt = Date.now() + UPDATE_CHECK_MS;
+                threadNote(job, t, 'Reddit edit tab closed, will retry');
+              }
             }
           }
         });
@@ -1726,6 +1830,37 @@ function restoreScheduler() {
   }).then(function () { return withJobs(function () {}, true); });
 }
 var schedulerReady = restoreScheduler();
+chrome.storage.onChanged.addListener(function (changes, area) {
+  if (area !== 'sync') return;
+  // A partially synced settings snapshot at startup must not disable later
+  // scheduling after the missing keys arrive. Never run on fallback defaults.
+  schedulerReady = schedulerReady.catch(restoreScheduler);
+  schedulerReady.then(scheduleSettings).then(function () {
+    function changed(key) {
+      return changes[key] && changes[key].oldValue !== changes[key].newValue;
+    }
+    var timing = ['liveLead', 'vetoLead', 'vetoMinutes', 'checkMinutes'].some(changed);
+    if (!timing && !changed('lowMemory') && !changed('groupTabs')) return;
+    return withJobs(function (jobs) {
+      return jobList(jobs).filter(hasWork).map(function (job) {
+        var live = job.threads.live;
+        if (timing && !job.build && !job.errors && !job.overSince && !workInFlight(job)) {
+          job.nextCheckAt = Date.now();
+          if (live && live.update && live.update.status === 'waiting' && !live.update.buildErrors) {
+            live.update.nextAt = job.nextCheckAt;
+          }
+        }
+        return job;
+      });
+    }).then(function (jobs) {
+      return Promise.all(jobs.map(async function (job) {
+        if (job.watchTabId == null || workInFlight(job)) return;
+        if (changed('groupTabs')) await regroupTab(job.watchTabId);
+        await parkWatcher(job);
+      }));
+    });
+  }).then(tick).catch(function (e) { console.error('[PMT] could not reload preferences', e); });
+});
 chrome.runtime.onStartup.addListener(function () { schedulerReady.then(tick); });
 liveGroup();
 schedulerReady.then(tick).catch(function (e) { console.error('[PMT schedule] restore failed', e); });

@@ -13,33 +13,11 @@ function lpText(el) {
 }
 
 
-function normalizeTeamName(name) {
-  var normalized = String(name || '')
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/\b(the|team|esports?|gaming|cs|club|clan)\b/g, '')
-    .replace(/[^a-z0-9]/g, '');
-
-  var aliases = {
-    navi: 'natusvincere',
-    innercircle: 'ic',
-    nip: 'ninjasinpyjamas',
-    '1w': '1win',
-    lag: "life's a game",
-    betclic: 'betclicapogee',
-  };
-
-  return aliases[normalized] || normalized;
-}
-
-function isMatchingTeam(hltvName, liquipediaName) {
-  var expected = normalizeTeamName(hltvName);
-  var actual = normalizeTeamName(liquipediaName);
-
-  return !!expected && expected === actual;
-}
-
+// Each HLTV tab runs one generation at a time. Keep that generation's
+// identity index stable until all of its team and bracket reads finish.
+var teamRules = (typeof PMTTeams === 'undefined' ? require('./team-rules.js') : PMTTeams).create([]);
+function normalizeTeamName(name) { return teamRules.id(name); }
+function isMatchingTeam(hltvName, liquipediaName) { return teamRules.same(hltvName, liquipediaName); }
 
 // Liquipedia flag images are named like ".../36px-Fr_hd.png"
 function lpFlag(img) {
@@ -501,29 +479,11 @@ function prettyRound(name) {
     .trim();
 }
 
-var ORG_WORDS = ['esports', 'esport', 'gaming', 'team', 'club'];
-
-function normName(s) {
-  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-// HLTV says "Falcons" where the bracket says "Team Falcons", so a comparison on
-// the significant words has to succeed too - otherwise a match is only found
-// when the Liquipedia team page happened to load and supply its own spelling.
-function orgName(s) {
-  return String(s || '')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(function (w) { return w && ORG_WORDS.indexOf(w) < 0; })
-    .join('');
-}
-
 function nameMatches(entryNames, candidates) {
   for (var i = 0; i < entryNames.length; i++) {
     for (var j = 0; j < candidates.length; j++) {
       if (!candidates[j]) continue;
-      if (normName(entryNames[i]) === normName(candidates[j])) return true;
-      if (orgName(entryNames[i]) && orgName(entryNames[i]) === orgName(candidates[j])) return true;
+      if (isMatchingTeam(entryNames[i], candidates[j])) return true;
     }
   }
   return false;

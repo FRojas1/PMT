@@ -30,31 +30,18 @@
  * The same watch tab runs both generation pipelines.
  */
 
-var DEFAULTS = {
-  subreddit: 'GlobalOffensive',
-  autoOpen: true,
-  flair: 'Discussion | Esports',
-  flairSelector: '.linkflair.linkflair-discussion.linkflair-esports > .linkflairlabel',
-  flairApplySelector: '#newlink-flair-dropdown > form > button',
-  logoOverrides: {}
-};
-
-function getSettings() {
-  return new Promise(function (resolve) {
-    chrome.storage.sync.get(DEFAULTS, function (v) { resolve(v || DEFAULTS); });
-  });
-}
+function getSettings() { return PMTSettings.read(); }
 
 /* ---------------------------------------------------------- optional reads */
 
-var OPTIONAL_READ_MS = 25000;
-var MISS_TTL_MS = 15 * 60000;
+var MISS_TTL_MS = PMTSettings.defaults.missMinutes * 60000;
 var lookupSequence = 0;
 
 // One request covers every fallback for that resource, including response
 // body reads. A search and the resulting article have separate budgets.
 // Keep a local timer even for messages in case the worker never replies.
-function optionalReads(opts) {
+function optionalReads(opts, settings) {
+  var budget = settings.lookupSeconds * 1000;
   var pending = new Map(), timedOut = [], progressTimer;
   function progress() {
     if (!opts.requestId || progressTimer) return;
@@ -68,7 +55,7 @@ function optionalReads(opts) {
   async function read(label, work) {
     var controller = new AbortController();
     var op = { lookupId: Date.now().toString(36) + '-' + (++lookupSequence),
-      buildId: opts.requestId, deadline: Date.now() + OPTIONAL_READ_MS };
+      buildId: opts.requestId, deadline: Date.now() + budget };
     var timer;
     pending.set(op.lookupId, label);
     progress();
@@ -81,14 +68,14 @@ function optionalReads(opts) {
         controller.abort(err);
         chrome.runtime.sendMessage({ type: 'cancelLookup', lookupId: op.lookupId },
           function () { void chrome.runtime.lastError; });
-      }, OPTIONAL_READ_MS + 500);
+      }, budget + 500);
     });
     try {
       return await Promise.race([work(op, controller.signal), timeout]);
     } catch (e) {
       if (e && e.timedOut) {
         timedOut.push(label + (e.stage ? ' (' + e.stage + ')' : ''));
-        PMTLog.warn('optional lookup timed out', { label: label, stage: e.stage, budgetMs: OPTIONAL_READ_MS });
+        PMTLog.warn('optional lookup timed out', { label: label, stage: e.stage, budgetMs: budget });
       }
       throw e;
     } finally {
@@ -97,7 +84,7 @@ function optionalReads(opts) {
       progress();
     }
   }
-  return { read: read, timedOut: timedOut, finish: function () { clearTimeout(progressTimer); } };
+  return { read: read, retry: !!opts.retry, timedOut: timedOut, finish: function () { clearTimeout(progressTimer); } };
 }
 
 function askWorker(op, signal, message) {
@@ -192,12 +179,13 @@ function cacheForget(key) {
 // Existing positive entries are URL strings. A rejected page or empty result
 // temporarily replaces the entry. Never accept a similarly named roster.
 function cacheMiss(kind, hltvUrl, name, reason) {
+  if (!MISS_TTL_MS) { cacheForget(liquipediaCacheKey(kind, hltvUrl, name)); return null; }
   cacheSet(liquipediaCacheKey(kind, hltvUrl, name),
     { name: name, retryAt: Date.now() + MISS_TTL_MS, reason: reason });
   return null;
 }
 
-function liquipediaUrlFor(kind, hltvUrl, searchName, override, forget, reads) {
+function liquipediaUrlFor(kind, hltvUrl, searchName, override, forget, reads, onCooldown) {
   var key = liquipediaCacheKey(kind, hltvUrl, searchName);
   var label = 'liquipedia ' + kind;
   if (override) {
@@ -214,8 +202,9 @@ function liquipediaUrlFor(kind, hltvUrl, searchName, override, forget, reads) {
       PMTLog.info(label + ' cache hit', { name: searchName, key: key, url: hit });
       return hit;
     }
-    if (hit && hit.name === searchName && hit.retryAt > Date.now()) {
+    if (!reads.retry && hit && hit.name === searchName && hit.retryAt > Date.now()) {
       PMTLog.info(label + ' search on cooldown', hit);
+      if (onCooldown) onCooldown(hit.reason);
       return '';
     }
     if (!searchName) return '';
@@ -311,30 +300,16 @@ function mergeDirectory(a, b) {
   return out;
 }
 
-var ORG_WORDS = ['esports', 'esport', 'gaming', 'team', 'club'];
-
-// "FUT Esports" and "FUT" are the same org; so are "Team Vitality" and
-// "Vitality". Comparing on the significant words only lets the two spellings
-// meet. Splitting into words first means a standalone "Esports" is dropped
-// while a name that merely contains those letters is left alone.
-function orgKey(name) {
-  return String(name || '')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(function (w) { return w && ORG_WORDS.indexOf(w) < 0; })
-    .join('');
-}
-
 // Find a team in the HLTV event directory by a name that may carry a different
 // org suffix. Returns { name, flag, url } using HLTV's own spelling.
 function lookupTeam(directory, name) {
   if (!directory) return null;
-  if (directory[name]) return Object.assign({ name: name }, directory[name]);
-  var want = orgKey(name);
+  if (Object.hasOwn(directory, name)) return Object.assign({ name: name }, directory[name]);
+  var want = normalizeTeamName(name);
   if (!want) return null;
   var names = Object.keys(directory);
   for (var i = 0; i < names.length; i++) {
-    if (orgKey(names[i]) === want) return Object.assign({ name: names[i] }, directory[names[i]]);
+    if (normalizeTeamName(names[i]) === want) return Object.assign({ name: names[i] }, directory[names[i]]);
   }
   return null;
 }
@@ -374,7 +349,7 @@ function legacyCopy(text) {
 function submitUrl(title, subreddit, flair) {
   return 'https://old.reddit.com/r/' + encodeURIComponent(subreddit) +
     '/submit?selftext=true&title=' + encodeURIComponent(title) +
-    (flair ? '#pmt-flair=' + encodeURIComponent(flair) : '');
+    '#pmt-manual=1&pmt-flair=' + encodeURIComponent(flair || '');
 }
 
 function field(parent, id, label, placeholder) {
@@ -408,6 +383,9 @@ function buildPanel() {
     lp.appendChild(input);
   });
   panel.appendChild(lp);
+  var manage = el('button', 'pmt-btn', 'Manage team aliases');
+  manage.addEventListener('click', function () { chrome.runtime.sendMessage({ type: 'openTeamSettings' }); });
+  lp.appendChild(manage);
 
   panel.appendChild(el('label', 'pmt-label', 'Highlights (one per line: Title | url)'));
   var hl = el('textarea', 'pmt-hl');
@@ -571,7 +549,7 @@ var lastKind = 'post';
 // opts.scheduled: the scheduler's job id. The run is the same, but nothing is
 // copied (this is a background tab, the clipboard is not ours to use) and the
 // result goes to opts.onDone instead of to a reddit tab opened from here.
-function generate(opts) {
+async function generate(opts) {
   opts = opts || {};
   var kind = opts.kind || lastKind;
   var done = opts.onDone || function () {};
@@ -588,6 +566,26 @@ function generate(opts) {
   PMTLog.start(location.href);
   if (opts.scheduled) PMTLog.info('scheduled run', { job: opts.scheduled });
   status('Reading match page…');
+  var settings;
+  try {
+    settings = await getSettings();
+    teamRules = PMTTeams.create(settings.teams);
+  } catch (e) {
+    busy = false;
+    status('Could not read settings. ' + e.message, true);
+    return done({ ok: false, error: 'Could not read settings. ' + e.message });
+  }
+  var show = PMTSettings.content(settings, kind);
+  var needTeams = show.teams || show.next;
+  var needEvent = show.event || show.next || show.streams;
+  var needRoles = show.roles && (show.teams || show.lineups || show.stats || show.maps);
+  var includeMaps = show.maps && (kind === 'post' || opts.matchOver || settings.liveMaps);
+  MISS_TTL_MS = settings.missMinutes * 60000;
+  var logos = Object.assign(Object.create(null), settings.logoOverrides);
+  teamRules.rows.forEach(function (item) {
+    if (!item.logo) return;
+    [item.name].concat(item.aliases).forEach(function (name) { logos[name.toLowerCase()] = item.logo; });
+  });
 
   var d;
   try {
@@ -595,7 +593,7 @@ function generate(opts) {
   } catch (e) {
     PMTLog.error('scrapeMatch threw', e);
     busy = false;
-    PMTLog.save();
+    PMTLog.save(settings.runLogs);
     status('Could not read the match page: ' + e.message, true);
     return done({ ok: false, error: 'could not read the match page: ' + e.message });
   }
@@ -617,14 +615,16 @@ function generate(opts) {
   });
   if (!d.teams[0] || !d.teams[0].name) {
     busy = false;
-    PMTLog.save();
+    PMTLog.save(settings.runLogs);
     status('This does not look like a match page.', true);
     return done({ ok: false, error: 'this does not look like a match page' });
   }
 
   var hlBox = document.getElementById('pmt-hl');
   var highlights = null;
-  if (kind !== 'live') {
+  hlBox.hidden = !show.highlights;
+  hlBox.previousElementSibling.hidden = !show.highlights;
+  if (show.highlights) {
     if (!hlBox.value && d.highlights.length) {
       hlBox.value = d.highlights.map(function (h) { return h.title + ' | ' + h.url; }).join('\n');
       hlBox.dataset.pristine = hlBox.value;
@@ -648,20 +648,24 @@ function generate(opts) {
     t2: !!opts.fromPanel && !overrides.t2
   };
 
-  var reads = optionalReads(opts);
-  var notes = [];
+  var reads = optionalReads(opts, settings);
+  var notes = [], issues = [];
+  function issue(type, message) {
+    notes.push(message);
+    issues.push({ type: type, message: message });
+  }
   var result = null;   // what opts.onDone is handed at the end
-  var soft = function (label) {
+  var soft = function (label, type) {
     return function (e) {
       PMTLog.error(label, e);
-      notes.push(label + ' (' + (e.message || e) + ')');
+      issue(type || 'onExtra', label + ' (' + (e.message || e) + ')');
       return null;
     };
   };
 
   status('Fetching event, Liquipedia and overtime details…');
 
-  var eventPage = d.event.url
+  var eventPage = (show.event || show.next) && d.event.url
     ? fetchDoc(d.event.url, 'hltv event', reads).then(function (r) {
         var ev = readEventPage(r.doc);
         PMTLog.info('hltv event parsed', {
@@ -672,9 +676,9 @@ function generate(opts) {
       }).catch(soft('HLTV event page'))
     : Promise.resolve(null);
 
-  var lpEvent = liquipediaUrlFor('event', d.event.url, d.event.name, overrides.event, forget.event, reads)
+  var lpEvent = !needEvent ? Promise.resolve(null) : liquipediaUrlFor('event', d.event.url, d.event.name, overrides.event, forget.event, reads)
     .then(function (url) {
-      if (!url) { notes.push('no Liquipedia event page found'); return null; }
+      if (!url) { issue('onEvent', 'no Liquipedia event page found'); return null; }
       return fetchDoc(url, 'liquipedia event', reads).then(function (r) {
         var kind = liquipediaPageKind(r.doc);
         // an event that resolved to a team page would put that team's streams
@@ -684,90 +688,85 @@ function generate(opts) {
           PMTLog.warn('liquipedia event page is not a tournament page', {
             url: url, kind: kind, title: lpPageTitle(r.doc), categories: pageCategories(r.doc).slice(0, 6)
           });
-          notes.push('Liquipedia event link was ' + describeKind(kind) +
+          issue('onEvent', 'Liquipedia event link was ' + describeKind(kind) +
                      ' (' + (lpPageTitle(r.doc) || url) + '), ignored');
           return cacheMiss('event', d.event.url, d.event.name, 'wrong page type');
         }
         return { url: url, doc: r.doc };
       });
-    }).catch(soft('Liquipedia event'));
+    }).catch(soft('Liquipedia event', 'onEvent'));
 
-  var lpTeams = [0, 1].map(function (i) {
-    var name = d.teams[i].name;
-    return liquipediaUrlFor('team', d.teams[i].urlPlain, name, overrides[i ? 't2' : 't1'],
-                            forget[i ? 't2' : 't1'], reads)
-      .then(function (url) {
-        if (!url) {
-          notes.push('no Liquipedia page for ' + name);
-          return null;
+  // A pinned URL and a manual correction still have to pass both checks.
+  // Cache each spelling independently, and prefer a previous verified hit.
+  async function resolveTeam(i) {
+    var team = d.teams[i], name = team.name, rule = teamRules.find(name);
+    if (!needTeams || (rule && rule.skip)) {
+      PMTLog.info('skipped Liquipedia team lookup', { name: name });
+      return null;
+    }
+    var field = i ? 't2' : 't1', panelField = document.getElementById('pmt-lp-' + field);
+    var pinned = rule && rule.url;
+    var manual = opts.fromPanel && overrides[field] && overrides[field] !== panelField.dataset.lastUrl;
+    var forced = manual ? overrides[field] : pinned;
+    var names = forced ? [name] : teamRules.names(name);
+    var cacheId = team.urlPlain || 'name:' + name.toLowerCase();
+    // Editing aliases must immediately bypass any stale failed lookup.
+    var custom = rule && teamRules.custom.includes(rule);
+    if (custom) cacheId += ':aliases:' + JSON.stringify([rule.name, rule.aliases]);
+    var mismatch = '', error = '', rejected = new Map();
+    function onCooldown(reason) {
+      // A cached mismatch is still a mismatch for intervention rules.
+      if (reason === 'team name mismatch') mismatch = 'Previous Liquipedia result did not match ' + name;
+    }
+    for (var n = 0; n < names.length; n++) {
+      var search = names[n], slot = cacheId + (n ? ':alt:' + search : '');
+      var url, r;
+      try {
+        url = pinned && !manual ? pinned :
+          await liquipediaUrlFor('team', slot, search, forced, forget[field], reads, onCooldown);
+        if (!url) continue;
+        if (rejected.has(url)) {
+          cacheMiss('team', slot, search, rejected.get(url));
+          continue;
         }
-        return fetchDoc(url, 'liquipedia team ' + name, reads).then(function (r) {
-          /*
-           * Is this actually a team? A tournament page has an infobox with a
-           * name and socials in it, so it parses cleanly into a team that never
-           * existed - `Bebop` once came back as European Pro League Series 6
-           * Play-In, and the thread listed the tournament's Twitter as the
-           * team's. Better to print the HLTV name alone and say why.
-           *
-           * The page has to *prove* it is a team, rather than merely fail to
-           * look like something else. Letting an unrecognised page through was
-           * the more cautious-sounding rule and the wrong one: it let
-           * `/counterstrike/Qualifier_Tournaments`, an index page with no
-           * infobox and no roster on it, print as a team called "Qualifier
-           * Tournaments". Nothing is lost by insisting - a page carrying
-           * neither a team infobox nor a squad table has nothing to contribute
-           * anyway, so rejecting it costs exactly the name it would have got
-           * wrong.
-           */
-          var kind = liquipediaPageKind(r.doc);
-          if (kind !== 'team') {
-            PMTLog.warn('liquipedia page for ' + name + ' is not a team page', {
-              url: url, kind: kind, title: lpPageTitle(r.doc),
-              categories: pageCategories(r.doc).slice(0, 6)
-            });
-            notes.push('Liquipedia link for ' + name + ' was ' + describeKind(kind) +
-                       ' (' + (lpPageTitle(r.doc) || url) + '), ignored');
-            return cacheMiss('team', d.teams[i].urlPlain, name, 'wrong page type');
-          }
-          var parsed = parseTeamPage(r.doc, url);
-          if (!isMatchingTeam(name, parsed.name)) {
-            PMTLog.warn('Liquipedia team name mismatch', {
-              expected: name,
-              found: parsed.name,
-              url: url
-            });
-
-            notes.push(
-              'Liquipedia team mismatch for ' + name +
-              ' (' + parsed.name + '), using HLTV data'
-            );
-
-            return cacheMiss('team', d.teams[i].urlPlain, name, 'team name mismatch');
-          }
-          PMTLog.info('liquipedia team parsed ' + name, teamSummary(parsed));
-          if (parsed.links.blocked.length) {
-            PMTLog.info('links dropped for ' + name + ' - reddit autoremoves these', {
-              dropped: parsed.links.blocked
-            });
-          }
-          if (!parsed.roster.length) {
-            PMTLog.warn('liquipedia team ' + name + ' has no roster', {
-              url: url,
-              squadTables: r.doc.querySelectorAll('.table2__table').length,
-              infobox: !!r.doc.querySelector('.fo-nttax-infobox'),
-              headings: Array.prototype.map.call(r.doc.querySelectorAll('h2,h3'), function (h) {
-                return h.textContent.replace(/\s+/g, ' ').trim().slice(0, 24);
-              }).slice(0, 12)
-            });
-            notes.push(name + ' roster empty');
-          }
-          return parsed;
-        });
-      }).catch(soft('Liquipedia ' + name));
+        r = await fetchDoc(url, 'liquipedia team ' + name, reads);
+      } catch (e) {
+        error = 'Liquipedia lookup for ' + search + ' failed (' + (e.message || e) + ')';
+        PMTLog.warn(error);
+        if (e.timedOut || e.name === 'AbortError') break;
+        continue;
+      }
+      var pageType = liquipediaPageKind(r.doc);
+      if (pageType !== 'team') {
+        error = 'Liquipedia link for ' + name + ' was ' + describeKind(pageType);
+        PMTLog.warn(error, { url: url, page: lpPageTitle(r.doc) });
+        rejected.set(url, 'wrong page type');
+        if (!pinned || manual) cacheMiss('team', slot, search, 'wrong page type');
+        continue;
+      }
+      var parsed = parseTeamPage(r.doc, url);
+      if (!isMatchingTeam(name, parsed.name)) {
+        mismatch = 'Liquipedia team mismatch for ' + name + ' (' + parsed.name + '), using HLTV data';
+        PMTLog.warn('Liquipedia team name mismatch', { expected: name, found: parsed.name, url: url });
+        rejected.set(url, 'team name mismatch');
+        if (!pinned || manual) cacheMiss('team', slot, search, 'team name mismatch');
+        continue;
+      }
+      if (!pinned && n) cacheSet(liquipediaCacheKey('team', cacheId, name), url);
+      PMTLog.info('liquipedia team parsed ' + name, teamSummary(parsed));
+      if (parsed.links.blocked.length) PMTLog.info('filtered team links', { dropped: parsed.links.blocked });
+      if (show.teams && !parsed.roster.length) notes.push(name + ' roster empty');
+      return parsed;
+    }
+    issue(mismatch ? 'onMismatch' : 'onTeam', mismatch || error || 'no Liquipedia page for ' + name);
+    return null;
+  }
+  var lpTeams = [0, 1].map(function (i) {
+    return resolveTeam(i).catch(soft('Liquipedia ' + d.teams[i].name, 'onTeam'));
   });
 
   var hltvTeamRoles = Promise.resolve(null);
-  if (rolesMissing(d.roles)) {
+  if (needRoles && rolesMissing(d.roles)) {
     PMTLog.info('match page has no role pills - fetching HLTV team pages');
     hltvTeamRoles = Promise.all([0, 1].map(function (i) {
       var url = d.teams[i] && d.teams[i].urlPlain;
@@ -788,7 +787,7 @@ function generate(opts) {
   // Only overtime maps need their stats page read. On a live page, only maps
   // that have actually finished can have overtime.
   var otMaps = d.maps.filter(function (m) {
-    return m.hasOt && m.statsUrl && (kind === 'live' ? m.status === 'finished' : m.played);
+    return includeMaps && m.hasOt && m.statsUrl && (kind === 'live' ? m.status === 'finished' : m.played);
   });
   PMTLog.info('overtime maps to fetch', otMaps.map(function (m) { return m.name; }));
   var overtimePages = Promise.all(otMaps.map(function (m) {
@@ -804,22 +803,17 @@ function generate(opts) {
             });
           })
         });
-        if (!ot.length) notes.push('no overtime rows for ' + m.name);
+        if (!ot.length) issue('onOvertime', 'no overtime rows for ' + m.name);
         return { id: m.mapstatsId, ot: ot };
       })
-      .catch(soft('overtime for ' + m.name));
+      .catch(soft('overtime for ' + m.name, 'onOvertime'));
   }));
 
-  var settingsRead = reads.read('extension settings', getSettings).catch(function () {
-    // The scheduled job already has its destination. On a manual run, avoid
-    // opening a default subreddit if the user's settings could not be read.
-    return Object.assign({}, DEFAULTS, { autoOpen: false });
-  });
-  Promise.all([settingsRead, eventPage, lpEvent, lpTeams[0], lpTeams[1], overtimePages, hltvTeamRoles])
+  Promise.all([eventPage, lpEvent, lpTeams[0], lpTeams[1], overtimePages, hltvTeamRoles])
     .then(function (r) {
-      var settings = r[0], ev = r[1], lpe = r[2], lp1 = r[3], lp2 = r[4], ots = r[5];
-      if (r[6]) {
-        d.roles = mergeRoles(d.roles, r[6]);
+      var ev = r[0], lpe = r[1], lp1 = r[2], lp2 = r[3], ots = r[4];
+      if (r[5]) {
+        d.roles = mergeRoles(d.roles, r[5]);
         PMTLog.info('roles after HLTV team pages', d.roles);
         if (rolesMissing(d.roles)) notes.push('no IGL/AWP pills on HLTV team pages');
       }
@@ -829,13 +823,13 @@ function generate(opts) {
         if (!o || !o.ot.length) return;
         // put the rows in page order: row 0 must be team 1
         overtimes[o.id] = o.ot.map(function (pair) {
-          return pair[0].team && pair[0].team.toLowerCase() === d.teams[1].name.toLowerCase()
+          return pair[0].team && isMatchingTeam(pair[0].team, d.teams[1].name)
             ? [pair[1], pair[0]] : pair;
         });
       });
 
       var next = null;
-      if (kind !== 'live' && lpe) {
+      if (show.next && lpe) {
         var names = [[d.teams[0].name, lp1 && lp1.name], [d.teams[1].name, lp2 && lp2.name]];
         var scores = [String(d.teams[0].score), String(d.teams[1].score)];
         next = nextRound(lpe.doc, names, scores, {
@@ -857,10 +851,12 @@ function generate(opts) {
       var tagOpponents = function (list) {
         return (list || []).map(function (name) {
           var opp = lookupTeam(directory, name);
-          var namesForTag = [name];
+          var namesForTag = teamRules.names(name);
+          var rule = teamRules.find(name);
           if (opp) namesForTag.push(opp.name);
           // logo from the flair table (any spelling), flag from HLTV when we have it
-          var tag = teamTag(namesForTag, opp && opp.flag, settings.logoOverrides);
+          if (rule && rule.logo) namesForTag.unshift(rule.name);
+          var tag = teamTag(namesForTag, opp && opp.flag, logos);
           if (tag) {
             if (opp && opp.name !== name) {
               PMTLog.info('next opponent matched under a different name',
@@ -869,14 +865,14 @@ function generate(opts) {
           } else {
             PMTLog.warn('next opponent has no flag or logo flair', { opponent: name });
           }
-          return { name: name, tag: tag };
+          return { name: rule && rule.display || name, tag: tag };
         });
       };
       if (next && next.advance) next.advance.opponents = tagOpponents(next.advance.opponents);
       if (next && next.drop) next.drop.opponents = tagOpponents(next.drop.opponents);
 
-      var streams = lpe ? parseStreams(lpe.doc) : [];
-      if (kind === 'live' && !streams.length) {
+      var streams = show.streams && lpe ? parseStreams(lpe.doc) : [];
+      if (show.streams && kind === 'live' && !streams.length) {
         streams = pickHltvStreams(d.hltvStreams);
         if (streams.length) {
           PMTLog.info('using HLTV match streams - Liquipedia had none', {
@@ -890,7 +886,7 @@ function generate(opts) {
         streams: streams.length,
         team1: teamSummary(lp1), team2: teamSummary(lp2)
       });
-      if (!lp1 || !lp2) {
+      if (show.teams && (!lp1 || !lp2)) {
         PMTLog.warn('team information will be incomplete', { team1: !!lp1, team2: !!lp2 });
       }
 
@@ -898,10 +894,22 @@ function generate(opts) {
       document.getElementById('pmt-lp-t1').value = (lp1 && lp1.url) || '';
       document.getElementById('pmt-lp-t2').value = (lp2 && lp2.url) || '';
 
+      var lp = [lp1, lp2];
+      d.teams = d.teams.map(function (team, i) {
+        var input = document.getElementById('pmt-lp-t' + (i + 1));
+        input.dataset.lastUrl = input.value;
+        var rule = teamRules.find(team.name), display = rule && rule.display;
+        if (display && lp[i]) lp[i] = Object.assign({}, lp[i], { name: display });
+        // Keep the original logo identity even if a different short name is printed.
+        var candidates = teamRules.names(team.name).map(censorName);
+        if (rule && rule.logo) candidates.unshift(rule.name);
+        return Object.assign({}, team, { name: display || team.name, flairNames: candidates });
+      });
+
       // Gambling brands out, as late as possible: everything above (the
       // bracket, the overtime rows, the flag directory) matches on the real
       // names. The thread gets a censored copy; see censor.js.
-      var clean = censorForThread(d, { lp: [lp1, lp2], lpe: lpe, streams: streams, next: next,
+      var clean = censorForThread(d, { lp: lp, lpe: lpe, streams: streams, next: next,
                                        highlights: highlights });
       if (clean.changed.length) {
         PMTLog.info('gambling brands kept out of the thread', { changed: clean.changed });
@@ -918,7 +926,8 @@ function generate(opts) {
         setting: ev && ev.setting,
         overtimes: overtimes,
         highlights: clean.highlights,
-        logoOverrides: settings.logoOverrides
+        logoOverrides: logos, sections: show,
+        liveStatus: settings.liveStatus, liveMaps: settings.liveMaps
       });
 
       // whatever the rules missed: say so, rather than let the filter find it
@@ -930,9 +939,9 @@ function generate(opts) {
 
       document.getElementById('pmt-title').value = out.title;
       document.getElementById('pmt-body').value = out.body;
-      if (kind !== 'live' && !next) notes.push('no bracket entry - "advances to" line omitted');
+      if (show.next && !next) notes.push('no bracket entry - "advances to" line omitted');
       PMTLog.info('rendered', { titleLength: out.title.length, bodyLength: out.body.length, notes: notes });
-      result = { ok: true, title: out.title, body: out.body, notes: notes, gamblingLeft: gamblingLeft };
+      result = { ok: true, title: out.title, body: out.body, notes: notes, issues: issues, gamblingLeft: gamblingLeft };
 
       if (opts.scheduled) {
         status('Built for the scheduled post - handing it to reddit.' +
@@ -963,7 +972,7 @@ function generate(opts) {
       reads.finish();
       if (result) result.timedOut = reads.timedOut;
       PMTLog.info('run finished', PMTLog.counts());
-      PMTLog.save();
+      PMTLog.save(settings.runLogs);
       refreshDiagnostics();
       done(result || { ok: false, error: 'the run ended without a thread' });
     });
@@ -975,7 +984,8 @@ function generate(opts) {
 var JOBS_KEY = 'pmt:jobs';
 var scheduleButtons = { live: null, post: null };
 var scheduledJobs = { live: null, post: null };
-var scheduledSubreddit = 'GlobalOffensive';
+var scheduledSubreddit = PMTSettings.defaults.subreddit;
+var schedulePrefs = PMTSettings.defaults;
 
 function matchIdHere() {
   return (location.pathname.match(/^\/matches\/(\d+)(?:\/|$)/) || [])[1] || '';
@@ -1001,14 +1011,14 @@ function paintScheduleButton(kind) {
   var thread = j && j.threads[kind];
   var state = j && !j.cancelled && thread ? thread.state : '';
   var label = kind === 'live' ? 'Schedule Live Match Discussion' : 'Schedule Post-Match Thread';
-  if (state === 'watching') label = kind === 'live' ? 'Scheduled - LMT + PMT' : 'Scheduled - PMT at match end';
+  if (state === 'watching') label = kind === 'live' ? (j.threads.post ? 'Scheduled - LMT + PMT' : 'Scheduled - LMT only') : 'Scheduled - PMT at match end';
   if (state === 'generating') label = 'Scheduled - building the thread…';
   if (state === 'submitting') label = 'Scheduled - posting to Reddit…';
   if (state === 'posted') label = kind === 'live'
     ? thread.finalState === 'done' ? 'LMT finalized ✓ - open the thread'
       : thread.finalState === 'stopped' ? 'LMT final edit needs attention'
       : j.liveUpdatesStopped ? 'LMT posted ✓ - updates stopped'
-      : j.overSince ? 'LMT posted ✓ - preparing PMT handoff'
+      : j.overSince ? 'LMT posted ✓ - preparing final update'
       : thread.waitingForVeto ? 'LMT posted ✓ - waiting for veto' : 'LMT posted ✓ - monitoring maps'
     : 'PMT posted ✓ - open the thread';
   if (state === 'skipped') label = 'LMT skipped - match already over';
@@ -1016,7 +1026,8 @@ function paintScheduleButton(kind) {
   if (state === 'failed') label = 'Scheduled thread failed - manage in Options';
   button.textContent = label;
   button.className = 'pmt-launch pmt-launch-schedule' + (state ? ' pmt-sched-' + state : '');
-  var tip = kind === 'live' ? 'Post an LMT 30 minutes before start, check for the veto from 5 minutes before start, update live maps and link the PMT'
+  var tip = kind === 'live' ? 'Prepare an LMT ' + schedulePrefs.liveLead + ' minutes before start' +
+    (schedulePrefs.pairPost ? ' and schedule the PMT' : ' without a PMT')
     : 'Post when the match ends';
   if (state === 'watching') {
     tip = (j.lastCheckAt ? 'Last checked ' + clockTime(j.lastCheckAt) + '. ' : '') +
@@ -1064,10 +1075,11 @@ function updateScheduledJobs(jobs) {
   });
 }
 function loadScheduledJobs() {
-  chrome.storage.sync.get({ subreddit: 'GlobalOffensive' }, function (settings) {
+  getSettings().then(function (settings) {
+    schedulePrefs = settings;
     scheduledSubreddit = String(settings.subreddit || 'GlobalOffensive').trim();
     chrome.storage.local.get([JOBS_KEY], function (v) { updateScheduledJobs(v && v[JOBS_KEY]); });
-  });
+  }).catch(function (e) { console.warn('[PMT] could not read scheduled preferences', e); });
 }
 // A match can start early while its watch tab is idle. Ask the scheduler
 // for a fresh check when HLTV changes the countdown to LIVE.
@@ -1085,7 +1097,7 @@ function watchForStart() {
 }
 chrome.storage.onChanged.addListener(function (changes, area) {
   if (area === 'local' && changes[JOBS_KEY]) updateScheduledJobs(changes[JOBS_KEY].newValue);
-  if (area === 'sync' && changes.subreddit) loadScheduledJobs();
+  if (area === 'sync' && (changes.subreddit || changes.pairPost || changes.liveLead)) loadScheduledJobs();
 });
 
 /* -------------------------------------------------------------- entrypoint */
@@ -1143,7 +1155,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     var isUpdate = msg.type === 'scheduledRegenerate';
     generate({
       kind: msg.kind === 'live' ? 'live' : 'post',
-      liveInfo: msg.liveInfo,
+      liveInfo: msg.liveInfo, retry: !!msg.retry,
       matchOver: !!msg.matchOver,
       postMatchUrl: msg.postMatchUrl || '',
       noOpen: true,
